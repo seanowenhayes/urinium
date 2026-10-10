@@ -25,9 +25,26 @@ The gameplay core is being rebuilt to match the original's structure.
 - Score, extra Manta every 10,000 points, explosion bursts and screen shake
 - SID-style synth streamed through CPAL on desktop and Web Audio in the browser
 
+**Done — Phase 3: the landing sequence**
+- Destroy all surface targets to trigger **"LAND NOW!"**, then touch down on the runway
+- Interior **fuel-element chamber**: pull fuel rods by timing the fire button against a countdown
+- **Escape** overflight as the dreadnought self-destructs
+- Fifteen themed dreadnoughts with level progression and a victory screen
+
 **Next**
-- Phase 3: "Land Now!" → runway landing → fuel-rod timing minigame → takeoff.
-- Phase 4: the fifteen dreadnoughts and difficulty tuning.
+- Phase 4: longer, more varied level layouts and difficulty tuning.
+
+### Debug keys
+
+Enable with `F1`, then:
+
+| Key | Action |
+|---|---|
+| `T` | Mark all surface targets destroyed (triggers "LAND NOW!") |
+| `L` | Teleport onto the landing runway |
+| `I` | Jump to the interior mini-game |
+| `O` | Jump to the escape overflight |
+| `V` | Jump to the victory screen |
 
 ## Controls
 

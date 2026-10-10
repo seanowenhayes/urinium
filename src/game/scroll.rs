@@ -59,10 +59,7 @@ const EXTRA_LIFE_INTERVAL: u32 = 10_000;
 // Palette
 // ---------------------------------------------------------------------------
 
-const SPACE: Color = Color::new(0.02, 0.02, 0.06, 1.0);
-const PORCELAIN: Color = Color::new(0.86, 0.87, 0.90, 1.0);
 const PORCELAIN_DARK: Color = Color::new(0.68, 0.69, 0.74, 1.0);
-const PORCELAIN_SEAM: Color = Color::new(0.76, 0.77, 0.81, 1.0);
 const WALL_FILL: Color = Color::new(0.58, 0.59, 0.64, 1.0);
 const WALL_EDGE: Color = Color::new(0.36, 0.37, 0.42, 1.0);
 const GOLD: Color = Color::new(1.0, 0.84, 0.15, 1.0);
@@ -88,6 +85,15 @@ fn circle_hits_rect(cx: f32, cy: f32, cr: f32, r: Rect2) -> bool {
     let dx = cx - nx;
     let dy = cy - ny;
     dx * dx + dy * dy <= cr * cr
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::new(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +218,12 @@ struct Level {
     runway: Rect2,
     /// Static fighters sitting on the hull.
     parked: Vec<(f32, f32)>,
+    // Theme colours.
+    hull: Color,
+    hull_dark: Color,
+    seam: Color,
+    accent: Color,
+    space: Color,
 }
 
 // --- enemies ---------------------------------------------------------------
@@ -410,7 +422,7 @@ impl Manta {
 // Level construction
 // ---------------------------------------------------------------------------
 
-fn build_level() -> Level {
+fn build_level(index: usize) -> Level {
     let length = 2400.0;
 
     let walls = vec![
@@ -471,7 +483,65 @@ fn build_level() -> Level {
         (1880.0, 90.0),
     ];
 
-    Level { name: theme::theme_for(0).name, length, walls, targets, ports, runway, parked }
+    Level {
+        name: theme::theme_for(index).name,
+        length,
+        walls,
+        targets,
+        ports,
+        runway,
+        parked,
+        hull: theme::theme_for(index).hull,
+        hull_dark: theme::theme_for(index).hull_dark,
+        seam: mix(theme::theme_for(index).hull, theme::theme_for(index).hull_dark, 0.5),
+        accent: theme::theme_for(index).accent,
+        space: theme::theme_for(index).space,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game modes
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Flying over the hull, destroying the defences.
+    Surface,
+    /// Inside the dreadnought, pulling fuel rods before the countdown ends.
+    Interior,
+    /// Final overflight as the dreadnought self-destructs.
+    Escape,
+    /// All levels cleared.
+    Victory,
+}
+
+/// The fuel-element chamber mini-game.
+struct Interior {
+    time_left: f32,
+    cursor: f32,
+    dir: f32,
+    speed: f32,
+    zone: f32,
+    zone_half: f32,
+    rods: u32,
+    flash: f32,
+    flash_ok: bool,
+}
+
+impl Interior {
+    fn new() -> Self {
+        Self {
+            time_left: 15.0,
+            cursor: 0.0,
+            dir: 1.0,
+            speed: 1.1,
+            zone: 0.5,
+            zone_half: 0.16,
+            rods: 0,
+            flash: 0.0,
+            flash_ok: false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +550,13 @@ fn build_level() -> Level {
 
 pub struct ScrollGame {
     level: Level,
+    level_index: usize,
+    mode: Mode,
+    interior: Option<Interior>,
+    can_land: bool,
+    landing_progress: f32,
+    escape_timer: f32,
+    escape_burst_timer: f32,
     manta: Manta,
     projectiles: Vec<Projectile>,
     enemy_shots: Vec<Projectile>,
@@ -505,7 +582,7 @@ pub struct ScrollGame {
 
 impl ScrollGame {
     pub async fn new() -> Self {
-        let level = build_level();
+        let level = build_level(0);
         let mut rng = RngState::seed_from_u64(0xC0FFEE);
         let mut stars = Vec::with_capacity(90);
         for _ in 0..90 {
@@ -518,6 +595,13 @@ impl ScrollGame {
 
         let mut game = Self {
             level,
+            level_index: 0,
+            mode: Mode::Surface,
+            interior: None,
+            can_land: false,
+            landing_progress: 0.0,
+            escape_timer: 0.0,
+            escape_burst_timer: 0.0,
             manta: Manta::new(40.0, (HULL_TOP + HULL_BOTTOM) * 0.5),
             projectiles: Vec::new(),
             enemy_shots: Vec::new(),
@@ -664,6 +748,58 @@ impl ScrollGame {
             self.msg = None;
         }
 
+        // Debug skips (enabled with F1).
+        if self.debug {
+            if is_key_pressed(KeyCode::T) {
+                for t in self.level.targets.iter_mut() {
+                    t.destroyed = true;
+                    t.health = 0;
+                }
+            }
+            if is_key_pressed(KeyCode::I) {
+                self.enter_interior();
+                return;
+            }
+            if is_key_pressed(KeyCode::O) {
+                self.enter_escape();
+                return;
+            }
+            if is_key_pressed(KeyCode::L) {
+                let r = self.level.runway;
+                self.manta.x = r.0 + 10.0;
+                self.manta.y = r.1 + r.3 * 0.5;
+                self.update_camera();
+            }
+            if is_key_pressed(KeyCode::V) {
+                self.mode = Mode::Victory;
+                return;
+            }
+        }
+
+        // Mode dispatch. Surface continues below; the others are self-contained.
+        match self.mode {
+            Mode::Surface => {}
+            Mode::Interior => {
+                self.update_interior(dt, fire_pressed);
+                self.update_camera();
+                self.audio.update(dt, MusicPhase::Reactor);
+                return;
+            }
+            Mode::Escape => {
+                self.update_escape(dt);
+                self.update_camera();
+                self.audio.update(dt, MusicPhase::Escape);
+                return;
+            }
+            Mode::Victory => {
+                if fire_pressed {
+                    self.restart_game();
+                }
+                self.audio.update(dt, MusicPhase::Victory);
+                return;
+            }
+        }
+
         // ---- timers ----
         if self.manta.invuln > 0.0 { self.manta.invuln -= dt; }
         if self.manta.backward_roll > 0.0 { self.manta.backward_roll -= dt; }
@@ -726,6 +862,21 @@ impl ScrollGame {
 
         if self.targets_left() == 0 {
             self.msg = Some(("LAND NOW!".to_string(), f32::INFINITY));
+            self.can_land = true;
+            let r = self.level.runway;
+            let over = self.manta.x >= r.0
+                && self.manta.x <= r.0 + r.2
+                && self.manta.y >= r.1 - 8.0
+                && self.manta.y <= r.1 + r.3 + 8.0;
+            if over {
+                self.landing_progress += dt;
+                if self.landing_progress >= 0.9 {
+                    self.enter_interior();
+                    return;
+                }
+            } else {
+                self.landing_progress = 0.0;
+            }
         }
 
         self.update_camera();
@@ -1017,11 +1168,168 @@ impl ScrollGame {
     }
 
     // -----------------------------------------------------------------------
+    // Phase 3: ground attack -> landing -> interior -> escape
+    // -----------------------------------------------------------------------
+
+    /// Rebuild the level for `index`, keeping score, hi-score and lives.
+    fn start_level(&mut self, index: usize) {
+        let lives = self.manta.lives.max(1);
+        self.level_index = index;
+        self.level = build_level(index);
+        self.manta = Manta::new(40.0, (HULL_TOP + HULL_BOTTOM) * 0.5);
+        self.manta.lives = lives;
+        self.projectiles.clear();
+        self.enemy_shots.clear();
+        self.enemies.clear();
+        self.drones.clear();
+        self.bursts.clear();
+        self.interior = None;
+        self.mode = Mode::Surface;
+        self.can_land = false;
+        self.landing_progress = 0.0;
+        self.escape_timer = 0.0;
+        self.wave_timer = 4.0;
+        self.elite_timer = 14.0;
+        self.drone_timer = 3.0;
+        self.msg = None;
+        self.spawn_parked();
+        self.update_camera();
+    }
+
+    fn restart_game(&mut self) {
+        self.score = 0;
+        self.start_level(0);
+        self.manta.lives = 3;
+        self.started = false;
+        self.msg = Some(("PRESS FIRE TO LAUNCH".to_string(), f32::INFINITY));
+    }
+
+    fn enter_interior(&mut self) {
+        self.mode = Mode::Interior;
+        self.msg = None;
+        self.interior = Some(Interior::new());
+        self.projectiles.clear();
+        self.enemy_shots.clear();
+        self.enemies.clear();
+        self.drones.clear();
+        self.audio.sfx(SfxType::PhaseTransition);
+    }
+
+    fn update_interior(&mut self, dt: f32, fire_pressed: bool) {
+        let mut finished = false;
+        let mut bonus = 0u32;
+        let mut sfx: Option<SfxType> = None;
+        {
+            let Some(it) = self.interior.as_mut() else {
+                return;
+            };
+            it.time_left -= dt;
+            it.cursor += it.dir * it.speed * dt;
+            if it.cursor > 1.0 {
+                it.cursor = 1.0;
+                it.dir = -1.0;
+            }
+            if it.cursor < 0.0 {
+                it.cursor = 0.0;
+                it.dir = 1.0;
+            }
+            if it.flash > 0.0 {
+                it.flash -= dt;
+            }
+
+            if fire_pressed && it.time_left > 0.0 {
+                let hit = (it.cursor - it.zone).abs() <= it.zone_half;
+                if hit {
+                    it.rods += 1;
+                    it.zone_half = (it.zone_half * 0.88).max(0.045);
+                    it.speed = (it.speed * 1.08).min(2.6);
+                    let mut rng = RngState::new();
+                    it.zone = rng.gen_range(0.15f32..0.85f32);
+                    it.flash = 0.22;
+                    it.flash_ok = true;
+                    sfx = Some(SfxType::PickupFuel);
+                } else {
+                    it.flash = 0.22;
+                    it.flash_ok = false;
+                    sfx = Some(SfxType::Hit);
+                }
+            }
+
+            if it.time_left <= 0.0 {
+                bonus = it.rods * 500;
+                finished = true;
+            }
+        }
+        if let Some(s) = sfx {
+            self.audio.sfx(s);
+        }
+        if finished {
+            self.add_score(bonus);
+            self.enter_escape();
+        }
+    }
+
+    fn enter_escape(&mut self) {
+        self.mode = Mode::Escape;
+        self.msg = None;
+        self.interior = None;
+        self.escape_timer = 3.5;
+        self.escape_burst_timer = 0.0;
+        self.enemy_shots.clear();
+        self.enemies.clear();
+        self.drones.clear();
+        self.audio.sfx(SfxType::ExplosionLarge);
+    }
+
+    fn update_escape(&mut self, dt: f32) {
+        self.escape_timer -= dt;
+        self.escape_burst_timer -= dt;
+        if self.escape_burst_timer <= 0.0 {
+            self.escape_burst_timer = 0.12;
+            let mut rng = RngState::new();
+            let x = self.camera_x + rng.gen_range(0.0f32..SCREEN_W);
+            let y = HULL_TOP + rng.gen_range(0.0f32..(HULL_BOTTOM - HULL_TOP));
+            let big = rng.gen_range(0.0f32..1.0) < 0.3;
+            self.burst(x, y, big);
+            if rng.gen_range(0.0f32..1.0) < 0.25 {
+                self.audio.sfx(SfxType::ExplosionSmall);
+            }
+        }
+
+        // Drift forward and recentre.
+        self.manta.x = (self.manta.x + 70.0 * dt).min(self.level.length - 20.0);
+        self.manta.engine += dt * 6.0;
+        let mid = (HULL_TOP + HULL_BOTTOM) * 0.5;
+        self.manta.y = (self.manta.y + (mid - self.manta.y) * dt).clamp(HULL_TOP + 8.0, HULL_BOTTOM - 8.0);
+
+        if self.escape_timer <= 0.0 {
+            let next = self.level_index + 1;
+            if next >= theme::THEMES.len() {
+                self.mode = Mode::Victory;
+                self.add_score(5000);
+                self.audio.sfx(SfxType::PickupBonus);
+            } else {
+                self.add_score(2000);
+                self.start_level(next);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Rendering
     // -----------------------------------------------------------------------
 
     fn render(&self) {
-        clear_background(SPACE);
+        if self.mode == Mode::Interior {
+            self.render_interior();
+            return;
+        }
+        if self.mode == Mode::Victory {
+            self.render_victory();
+            return;
+        }
+
+        clear_background(self.level.space);
 
         // Everything (world, stars and HUD) is drawn in the 320x200 camera space
         // so it all scales to the window together.
@@ -1085,18 +1393,19 @@ impl ScrollGame {
     }
 
     fn draw_hull(&self, ox: f32, oy: f32) {
-        draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, HULL_BOTTOM - HULL_TOP, PORCELAIN);
+        let l = &self.level;
+        draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, HULL_BOTTOM - HULL_TOP, l.hull);
 
         let start = (ox / 24.0).floor() as i32 * 24;
         let mut sx = start as f32;
         while sx - ox < SCREEN_W + 24.0 {
-            draw_rectangle(sx - ox, HULL_TOP + oy, 1.0, HULL_BOTTOM - HULL_TOP, PORCELAIN_SEAM);
+            draw_rectangle(sx - ox, HULL_TOP + oy, 1.0, HULL_BOTTOM - HULL_TOP, l.seam);
             sx += 24.0;
         }
-        draw_rectangle(0.0, HULL_TOP + 3.0 + oy, SCREEN_W, 1.0, PORCELAIN_DARK);
-        draw_rectangle(0.0, HULL_BOTTOM - 4.0 + oy, SCREEN_W, 1.0, PORCELAIN_DARK);
-        draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, 2.0, GOLD);
-        draw_rectangle(0.0, HULL_BOTTOM - 2.0 + oy, SCREEN_W, 2.0, GOLD);
+        draw_rectangle(0.0, HULL_TOP + 3.0 + oy, SCREEN_W, 1.0, l.hull_dark);
+        draw_rectangle(0.0, HULL_BOTTOM - 4.0 + oy, SCREEN_W, 1.0, l.hull_dark);
+        draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, 2.0, l.accent);
+        draw_rectangle(0.0, HULL_BOTTOM - 2.0 + oy, SCREEN_W, 2.0, l.accent);
     }
 
     fn draw_runway(&self, ox: f32, oy: f32) {
@@ -1107,7 +1416,7 @@ impl ScrollGame {
             return;
         }
         draw_rectangle(x, y, r.2, r.3, RUNWAY);
-        draw_rectangle_lines(x, y, r.2, r.3, 1.5, GOLD);
+        draw_rectangle_lines(x, y, r.2, r.3, 1.5, self.level.accent);
         let mut cx = x + 6.0;
         while cx < x + r.2 - 6.0 {
             draw_rectangle(cx, y + r.3 * 0.5 - 1.0, 8.0, 2.0, Color::new(0.9, 0.9, 0.9, 0.8));
@@ -1365,6 +1674,20 @@ impl ScrollGame {
             );
         }
 
+        // Landing progress.
+        if self.can_land && self.landing_progress > 0.0 {
+            let frac = (self.landing_progress / 0.9).clamp(0.0, 1.0);
+            draw_text("LANDING", 140.0, 148.0, 10.0, WHITE);
+            draw_rectangle(100.0, 152.0, 120.0, 6.0, Color::new(0.2, 0.2, 0.3, 1.0));
+            draw_rectangle(100.0, 152.0, 120.0 * frac, 6.0, GREEN);
+        }
+
+        // Escape banner.
+        if self.mode == Mode::Escape {
+            let d = measure_text("ESCAPE!", None, 22, 1.0);
+            draw_text("ESCAPE!", (SCREEN_W - d.width) / 2.0, 56.0, 22.0, GOLD);
+        }
+
         if let Some((m, _)) = &self.msg {
             let flash = m == "LAND NOW!" && (self.time * 4.0) as i32 % 2 == 0;
             if !flash {
@@ -1372,5 +1695,76 @@ impl ScrollGame {
                 draw_text(m, (SCREEN_W - d.width) / 2.0, 100.0, 20.0, GOLD);
             }
         }
+    }
+
+    /// Interior mini-game screen: pull fuel rods before the countdown ends.
+    fn render_interior(&self) {
+        clear_background(Color::new(0.03, 0.05, 0.04, 1.0));
+        let camera = Camera2D {
+            target: vec2(SCREEN_W / 2.0, SCREEN_H / 2.0),
+            zoom: vec2(2.0 / SCREEN_W, 2.0 / SCREEN_H),
+            ..Default::default()
+        };
+        set_camera(&camera);
+
+        draw_text("FUEL ELEMENT CHAMBER", 44.0, 34.0, 18.0, GOLD);
+
+        if let Some(it) = &self.interior {
+            // Countdown bar.
+            let frac = (it.time_left / 15.0).clamp(0.0, 1.0);
+            draw_rectangle(40.0, 46.0, 240.0, 8.0, Color::new(0.15, 0.15, 0.2, 1.0));
+            draw_rectangle(40.0, 46.0, 240.0 * frac, 8.0, if frac > 0.3 { GREEN } else { RED });
+            draw_rectangle_lines(40.0, 46.0, 240.0, 8.0, 1.0, WHITE);
+
+            // Timing track.
+            let tx = 40.0;
+            let tw = 240.0;
+            let ty = 112.0;
+            draw_rectangle(tx, ty - 6.0, tw, 12.0, Color::new(0.1, 0.1, 0.14, 1.0));
+            draw_rectangle(
+                tx + (it.zone - it.zone_half) * tw,
+                ty - 9.0,
+                it.zone_half * 2.0 * tw,
+                18.0,
+                Color::new(0.2, 0.9, 0.3, 0.7),
+            );
+            draw_rectangle(tx + it.cursor * tw - 1.0, ty - 13.0, 2.0, 26.0, WHITE);
+
+            if it.flash > 0.0 {
+                let (txt, c) = if it.flash_ok { ("PULL!", GREEN) } else { ("MISS", RED) };
+                let d = measure_text(txt, None, 18, 1.0);
+                draw_text(txt, (SCREEN_W - d.width) / 2.0, 156.0, 18.0, c);
+            }
+
+            draw_text(&format!("FUEL RODS: {}", it.rods), 40.0, 176.0, 14.0, WHITE);
+            draw_text(&format!("TIME: {:.1}", it.time_left.max(0.0)), 210.0, 176.0, 14.0, WHITE);
+            draw_text(
+                "PRESS FIRE WHEN THE MARKER IS IN THE GREEN",
+                24.0,
+                192.0,
+                10.0,
+                Color::new(0.7, 0.7, 0.8, 1.0),
+            );
+        }
+
+        set_default_camera();
+    }
+
+    /// End-of-game screen.
+    fn render_victory(&self) {
+        clear_background(Color::new(0.02, 0.02, 0.06, 1.0));
+        let camera = Camera2D {
+            target: vec2(SCREEN_W / 2.0, SCREEN_H / 2.0),
+            zoom: vec2(2.0 / SCREEN_W, 2.0 / SCREEN_H),
+            ..Default::default()
+        };
+        set_camera(&camera);
+
+        draw_text("VICTORY!", 104.0, 66.0, 32.0, GREEN);
+        draw_text("ALL FIFTEEN DREADNOUGHTS DESTROYED", 24.0, 104.0, 12.0, WHITE);
+        draw_text(&format!("FINAL SCORE: {}", self.score), 96.0, 134.0, 16.0, YELLOW);
+        draw_text("PRESS FIRE TO PLAY AGAIN", 76.0, 176.0, 12.0, Color::new(0.8, 0.8, 0.9, 1.0));
+
+        set_default_camera();
     }
 }
