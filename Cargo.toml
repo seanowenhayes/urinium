@@ -3,14 +3,10 @@ name = "urinium"
 version = "0.1.0"
 edition = "2021"
 
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = false
-
 [dependencies]
 macroquad = { version = "0.4", default-features = false, features = ["log"] }
-serde = { version = "1.0", features = ["derive"] }
 
-# Desktop-only: native audio output and logging.
+# Desktop-only: native audio output (SID synth playback) and logging.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.15"
 tracing = "0.1"

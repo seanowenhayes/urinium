@@ -112,11 +112,11 @@ impl AudioOutput {
         }
     }
 
-    /// Update the audio engine (call from game loop for music/SFX sequencing)
-    /// Note: Actual sample generation happens in the CPAL callback
-    pub fn update_engine(&self, dt: f32, phase: &crate::game::state::GameState, config: &crate::game::config::Config) {
+    /// Update the audio engine (music/SFX sequencing). Sample generation for
+    /// playback happens in the CPAL callback.
+    pub fn update_engine(&self, dt: f32, phase: crate::game::audio::MusicPhase) {
         if let Ok(mut eng) = self.engine.lock() {
-            crate::game::audio::update_audio(&mut eng, dt, phase, config);
+            crate::game::audio::update_audio(&mut eng, dt, phase);
         }
     }
 }

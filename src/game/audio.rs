@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 // ========================================================================
 
 pub const SAMPLE_RATE: u32 = 44100;
-const SID_CLOCK: f32 = 1_000_000.0; // ~1MHz SID clock
 
 /// SID Waveforms
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,7 +467,6 @@ impl MusicTrack {
 #[derive(Debug)]
 pub struct AudioBuffer {
     samples: Vec<f32>,
-    sample_rate: u32,
 }
 
 impl AudioBuffer {
@@ -476,7 +474,6 @@ impl AudioBuffer {
         let len = (duration_sec * sample_rate as f32) as usize;
         Self {
             samples: vec![0.0; len],
-            sample_rate,
         }
     }
 
@@ -593,7 +590,7 @@ impl AudioEngine {
         // Tick SFX SID
         let sample_dt = 1.0 / SAMPLE_RATE as f32;
         for i in 0..samples_needed {
-            let mut sfx_sample = self.sfx_sid.tick(sample_dt);
+            let sfx_sample = self.sfx_sid.tick(sample_dt);
             output[i] += sfx_sample * 0.5; // SFX at half volume
         }
 
@@ -991,7 +988,7 @@ pub enum ExplosionType {
 impl ExplosionParticle {
     pub fn new(pos: Vec2, etype: ExplosionType) -> Self {
         let mut rng = RngState::new();
-        let (count, speed_range, size_range, lifetime_range) = match etype {
+        let (_count, speed_range, size_range, lifetime_range) = match etype {
             ExplosionType::Small => (8, (30.0, 80.0), (2.0, 5.0), (0.3, 0.6)),
             ExplosionType::Medium => (16, (50.0, 150.0), (3.0, 8.0), (0.5, 1.0)),
             ExplosionType::Large => (32, (80.0, 250.0), (4.0, 12.0), (0.8, 1.5)),
@@ -1181,107 +1178,54 @@ impl ScreenEffects {
 }
 
 // ========================================================================
-// RASTER-SPLIT HUD (emulated)
+// MUSIC PHASES
 // ========================================================================
 
-/// Raster-split HUD - draws HUD on separate "raster line" for authentic C64 feel
-pub fn draw_raster_hud(game_data: &crate::game::state::GameData, config: &crate::game::config::Config, screen_effects: &ScreenEffects) {
-    let shake = screen_effects.get_shake_offset();
-
-    // Raster line 0-15: Top border (blank)
-    draw_rectangle(0.0, 0.0, 320.0, 16.0, BLACK);
-
-    // Raster line 16-31: Score/Hi-score (character row 1)
-    let y = 18.0 + shake.y;
-    draw_text(&format!("SCORE:{:06}", game_data.player.score), 2.0 + shake.x, y, 14.0, WHITE);
-    draw_text(&format!("HI:{:06}", game_data.player.hi_score), 130.0 + shake.x, y, 14.0, YELLOW);
-
-    // Raster line 32-47: Lives/Fuel (character row 2)
-    let y = 34.0 + shake.y;
-    // Lives as ship icons
-    for i in 0..game_data.player.lives.min(5) {
-        let x = 2.0 + i as f32 * 14.0 + shake.x;
-        draw_triangle(
-            Vec2::new(x + 6.0, y - 4.0),
-            Vec2::new(x, y + 4.0),
-            Vec2::new(x + 12.0, y + 4.0),
-            WHITE
-        );
-    }
-    // Fuel bar
-    let fuel_pct = game_data.player.fuel / crate::game::config::player::MAX_FUEL;
-    let bar_x = 180.0 + shake.x;
-    draw_rectangle(bar_x, y - 2.0, 100.0 * fuel_pct, 8.0, if fuel_pct > 0.25 { GREEN } else { RED });
-    draw_rectangle_lines(bar_x, y - 2.0, 100.0, 8.0, 1.0, WHITE);
-    draw_text("FUEL", bar_x, y - 4.0, 8.0, GRAY);
-
-    // Raster line 48-63: Dreadnought indicator (character row 3)
-    let y = 50.0 + shake.y;
-    draw_text(&format!("DREAD:{:02}/15", game_data.current_dreadnought + 1), 2.0 + shake.x, y, 14.0, WHITE);
-
-    // Phase indicator at bottom
-    let y = 186.0 + shake.y;
-    let phase_text = match &game_data.current_phase {
-        GameState::Approach { .. } => "APPROACH",
-        GameState::Surface { .. } => "SURFACE",
-        GameState::Reactor { .. } => "REACTOR",
-        GameState::Escape { .. } => "ESCAPE!",
-        GameState::Bonus { .. } => "BONUS",
-        _ => "",
-    };
-    if !phase_text.is_empty() {
-        draw_text(phase_text, 2.0 + shake.x, y, 14.0, YELLOW);
-    }
-
-    // Draw screen flash overlay
-    screen_effects.draw_flash();
+/// High-level phase used to select background music.
+///
+/// Decoupled from the old arena `GameState` so the scrolling game can drive the
+/// audio engine directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicPhase {
+    Ready,
+    Approach,
+    Surface,
+    Reactor,
+    Escape,
+    Bonus,
+    GameOver,
+    Victory,
 }
 
-// Need to add current_state to GameData - will do in state.rs integration
-
-// ========================================================================
-// INTEGRATION HELPERS
-// ========================================================================
-
-use crate::game::config::Config;
-use crate::game::state::GameState;
-
-/// Initialize audio engine with music for current phase
-pub fn init_audio_for_phase(engine: &mut AudioEngine, phase: &GameState, config: &Config) {
+/// Initialize the audio engine with the music for a phase.
+pub fn init_audio_for_phase(engine: &mut AudioEngine, phase: MusicPhase) {
     let track = match phase {
-        GameState::Title => create_title_music(),
-        GameState::Approach { .. } => create_approach_music(),
-        GameState::Surface { .. } => create_surface_music(),
-        GameState::Reactor { .. } => create_reactor_music(),
-        GameState::Escape { .. } => create_escape_music(),
-        GameState::Bonus { .. } => create_bonus_music(),
-        GameState::GameOver => create_gameover_music(),
-        GameState::Victory => create_victory_music(),
-        _ => create_title_music(),
+        MusicPhase::Ready => create_title_music(),
+        MusicPhase::Approach => create_approach_music(),
+        MusicPhase::Surface => create_surface_music(),
+        MusicPhase::Reactor => create_reactor_music(),
+        MusicPhase::Escape => create_escape_music(),
+        MusicPhase::Bonus => create_bonus_music(),
+        MusicPhase::GameOver => create_gameover_music(),
+        MusicPhase::Victory => create_victory_music(),
     };
     engine.play_music(track);
 }
 
-/// Update audio engine (call each frame) - generates SID samples and processes SFX queue
-/// Note: Actual audio output requires a streaming backend (rodio/cpal). For now, samples are generated
-/// and queued SFX are processed internally. Integrate with a proper audio backend for playback.
-pub fn update_audio(engine: &mut AudioEngine, dt: f32, phase: &GameState, config: &Config) {
-    // Check for phase change
-    static mut LAST_PHASE: Option<GameState> = None;
+/// Advance the audio engine one step: switch music on phase change, then
+/// generate samples and process the SFX queue.
+pub fn update_audio(engine: &mut AudioEngine, dt: f32, phase: MusicPhase) {
+    static mut LAST_PHASE: Option<MusicPhase> = None;
     let phase_changed = unsafe {
-        let changed = LAST_PHASE.as_ref() != Some(phase);
-        LAST_PHASE = Some(*phase);
+        let changed = LAST_PHASE != Some(phase);
+        LAST_PHASE = Some(phase);
         changed
     };
 
     if phase_changed {
-        init_audio_for_phase(engine, phase, config);
+        init_audio_for_phase(engine, phase);
     }
 
-    // Generate samples for music and procedural SFX
     engine.generate_samples(dt);
-
-    // Process queued SFX (triggered via engine.play_sfx)
-    // The SFX are handled internally by the AudioEngine's sfx_sid
     engine.update_sfx(dt);
 }
