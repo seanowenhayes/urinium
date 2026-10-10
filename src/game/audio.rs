@@ -513,6 +513,8 @@ struct SfxEvent {
     duration: f32,
     envelope: (f32, f32, f32, f32), // A, D, S, R
     start_time: f32,
+    /// Optional pitch target to slide toward over the duration.
+    slide_to: Option<f32>,
 }
 
 impl AudioEngine {
@@ -543,20 +545,22 @@ impl AudioEngine {
     }
 
     pub fn play_sfx(&mut self, sfx_type: SfxType) {
-        // Simple SFX using voice stealing on sfx_sid
-        let (voice, freq, wf, dur, env) = match sfx_type {
-            SfxType::Fire => (0, 880.0, Waveform::Pulse, 0.1, (0.001, 0.05, 0.0, 0.02)),
-            SfxType::ExplosionSmall => (1, 200.0, Waveform::Noise, 0.3, (0.001, 0.1, 0.0, 0.2)),
-            SfxType::ExplosionMedium => (0, 150.0, Waveform::Noise, 0.5, (0.001, 0.15, 0.05, 0.3)),
-            SfxType::ExplosionLarge => (0, 100.0, Waveform::Noise, 0.8, (0.001, 0.2, 0.1, 0.5)),
-            SfxType::PickupFuel => (2, 660.0, Waveform::Sawtooth, 0.2, (0.005, 0.1, 0.3, 0.1)),
-            SfxType::PickupBonus => (2, 1320.0, Waveform::Triangle, 0.3, (0.005, 0.1, 0.5, 0.2)),
-            SfxType::BarrelRoll => (1, 440.0, Waveform::Sawtooth, 0.15, (0.001, 0.05, 0.0, 0.1)),
-            SfxType::Hit => (0, 300.0, Waveform::Noise, 0.15, (0.001, 0.05, 0.0, 0.1)),
-            SfxType::TurretFire => (1, 550.0, Waveform::Pulse, 0.08, (0.001, 0.03, 0.0, 0.02)),
-            SfxType::MineWarning => (2, 220.0, Waveform::Sawtooth, 0.5, (0.05, 0.2, 0.5, 0.3)),
-            SfxType::DockMastertron => (0, 880.0, Waveform::Triangle, 0.5, (0.02, 0.2, 0.8, 0.4)),
-            SfxType::PhaseTransition => (1, 440.0, Waveform::Sawtooth, 0.4, (0.01, 0.15, 0.3, 0.3)),
+        // Simple SFX using voice stealing on sfx_sid.
+        // (voice, frequency, waveform, duration, envelope, slide target)
+        let (voice, freq, wf, dur, env, slide) = match sfx_type {
+            // Descending zap: the classic "pew".
+            SfxType::Fire => (0, 1700.0, Waveform::Pulse, 0.09, (0.001, 0.02, 0.0, 0.03), Some(210.0)),
+            SfxType::ExplosionSmall => (1, 320.0, Waveform::Noise, 0.3, (0.001, 0.1, 0.0, 0.2), None),
+            SfxType::ExplosionMedium => (0, 200.0, Waveform::Noise, 0.5, (0.001, 0.15, 0.05, 0.3), None),
+            SfxType::ExplosionLarge => (0, 120.0, Waveform::Noise, 0.8, (0.001, 0.2, 0.1, 0.5), None),
+            SfxType::PickupFuel => (2, 520.0, Waveform::Sawtooth, 0.2, (0.005, 0.1, 0.3, 0.1), Some(1040.0)),
+            SfxType::PickupBonus => (2, 660.0, Waveform::Triangle, 0.35, (0.005, 0.1, 0.5, 0.2), Some(1760.0)),
+            SfxType::BarrelRoll => (1, 300.0, Waveform::Sawtooth, 0.18, (0.001, 0.05, 0.0, 0.1), Some(900.0)),
+            SfxType::Hit => (0, 400.0, Waveform::Noise, 0.15, (0.001, 0.05, 0.0, 0.1), None),
+            SfxType::TurretFire => (1, 900.0, Waveform::Pulse, 0.08, (0.001, 0.03, 0.0, 0.02), Some(260.0)),
+            SfxType::MineWarning => (2, 300.0, Waveform::Sawtooth, 0.5, (0.05, 0.2, 0.5, 0.3), None),
+            SfxType::DockMastertron => (0, 660.0, Waveform::Triangle, 0.5, (0.02, 0.2, 0.8, 0.4), Some(1320.0)),
+            SfxType::PhaseTransition => (1, 220.0, Waveform::Sawtooth, 0.4, (0.01, 0.15, 0.3, 0.3), Some(880.0)),
         };
 
         self.sfx_queue.push(SfxEvent {
@@ -566,6 +570,7 @@ impl AudioEngine {
             duration: dur,
             envelope: env,
             start_time: 0.0,
+            slide_to: slide,
         });
     }
 
@@ -594,7 +599,7 @@ impl AudioEngine {
         let sample_dt = 1.0 / SAMPLE_RATE as f32;
         for i in 0..samples_needed {
             let sfx_sample = self.sfx_sid.tick(sample_dt);
-            output[i] += sfx_sample * 0.5; // SFX at half volume
+            output[i] += sfx_sample * 0.6; // SFX at a clear level
         }
 
         // Update SFX queue
@@ -622,6 +627,13 @@ impl AudioEngine {
                 voice.note_on(event.frequency);
                 voice.set_waveform(event.waveform);
                 voice.set_envelope(event.envelope.0, event.envelope.1, event.envelope.2, event.envelope.3);
+            }
+
+            // Pitch slide toward the target over the note's lifetime.
+            if let Some(target) = event.slide_to {
+                let t = (event.start_time / event.duration).clamp(0.0, 1.0);
+                self.sfx_sid.voices[event.voice].frequency =
+                    event.frequency + (target - event.frequency) * t;
             }
 
             if event.start_time >= event.duration {
