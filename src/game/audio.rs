@@ -475,6 +475,13 @@ impl MusicTrack {
                         if let Some(pw) = note.pulse_width {
                             voice.set_pulse_width(pw);
                         }
+                        // Per-voice envelope: plucked guitar/bass, not a drone.
+                        let env = match note.voice {
+                            1 => (0.005, 0.10, 0.45, 0.10), // bass
+                            2 => (0.003, 0.12, 0.12, 0.07), // rhythm guitar (palm muted)
+                            _ => (0.005, 0.18, 0.28, 0.14), // lead guitar
+                        };
+                        voice.set_envelope(env.0, env.1, env.2, env.3);
                         self.gate_rows[note.voice] = (note.duration * self.rows_per_beat).max(1.0);
                         self.gate_active[note.voice] = true;
                         events.push((note.voice, freq, true));
@@ -775,49 +782,44 @@ pub mod notes {
 
 // --- chiptune rock helpers -------------------------------------------------
 
+/// Lead "guitar" voice (0): sawtooth, plucky.
 fn lead(freq: f32, beats: f32) -> Note {
-    Note { frequency: freq, duration: beats, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None }
+    Note { frequency: freq, duration: beats, voice: 0, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
 }
 
+/// Bass voice (1).
 fn bass(freq: f32, beats: f32) -> Note {
     Note { frequency: freq, duration: beats, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
 }
 
-fn kick() -> Note {
-    Note { frequency: 55.0, duration: 0.2, voice: 2, waveform: Waveform::Triangle, pulse_width: None, slide_to: None }
+/// Rhythm "guitar" voice (2): palm-muted power-chord chug.
+fn rhythm(freq: f32, beats: f32) -> Note {
+    Note { frequency: freq, duration: beats, voice: 2, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
 }
 
-fn snare() -> Note {
-    Note { frequency: 220.0, duration: 0.2, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }
-}
-
-fn hat() -> Note {
-    Note { frequency: 6000.0, duration: 0.1, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }
-}
-
-/// One bar of a driving rock groove: a lead riff on voice 0, eighth-note bass on
-/// voice 1 (octave up on beat 3), and kick/snare/hat on voice 2. A lead entry of
-/// `0.0` is a rest. Bars do not loop individually so a song is a sequence of them.
+/// One bar of a three-piece rock groove: lead riff (voice 0), driving eighth-note
+/// bass (voice 1) and a palm-muted power-chord chug (voice 2). No drums — the
+/// guitars carry the rhythm. A lead entry of `0.0` is a rest. Bars do not loop
+/// individually so a song is a sequence of them.
 fn rock_bar(lead_line: &[(usize, f32)], lead_beats: f32, bass_root: f32) -> Pattern {
     let mut p = Pattern::new(16);
     p.step_len = 0.25;
     p.loop_pattern = false;
+    // Lead guitar.
     for &(step, freq) in lead_line {
         if freq > 0.0 {
             p.set_note(step, lead(freq, lead_beats));
         }
     }
+    // Bass: eighth notes, octave up on beat 3.
     for i in (0..16).step_by(2) {
         let f = if i == 8 { bass_root * 2.0 } else { bass_root };
-        p.set_note(i, bass(f, 0.45));
+        p.set_note(i, bass(f, 0.4));
     }
-    for i in 0..16 {
-        match i % 8 {
-            0 => { p.set_note(i, kick()); }
-            4 => { p.set_note(i, snare()); }
-            2 | 6 => { p.set_note(i, hat()); }
-            _ => {}
-        }
+    // Rhythm guitar: chug on every eighth, accented on the beat.
+    for i in (0..16).step_by(2) {
+        let beats = if i % 4 == 0 { 0.22 } else { 0.18 };
+        p.set_note(i, rhythm(bass_root * 2.0, beats));
     }
     p
 }
@@ -838,6 +840,7 @@ pub fn create_title_music() -> MusicTrack {
     track.add_pattern(g);  // 2
     track.add_pattern(d);  // 3
     track.pattern_order = vec![0, 1, 2, 3, 0, 1, 3, 3];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 8.0)); // power chord: root + fifth
     track
 }
 
@@ -887,6 +890,7 @@ pub fn create_surface_music() -> MusicTrack {
     track.add_pattern(g);  // 2
     track.add_pattern(d);  // 3
     track.pattern_order = vec![0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 3, 3];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 8.0)); // power chord: root + fifth
     track
 }
 
