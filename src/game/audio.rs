@@ -227,12 +227,15 @@ impl SidFilter {
         self.mode_hp = hp;
     }
 
-    /// Process audio through filter
+    /// Process audio through filter.
+    ///
+    /// Chamberlin state-variable filter. The frequency coefficient uses the exact
+    /// `2*sin(pi*fc/fs)` form and is clamped for stability; `q` is the damping
+    /// factor (small = resonant), not the Q factor.
     pub fn process(&mut self, input: f32) -> f32 {
-        // State variable filter (Chamberlin)
-        // f = 2 * sin(pi * fc / fs) ≈ 2 * pi * fc / fs for low frequencies
-        let f = 2.0 * std::f32::consts::PI * self.cutoff * 0.5; // SID cutoff range
-        let q = self.resonance * 2.0; // Q factor
+        let fc = (self.cutoff * 0.25).clamp(0.0, 0.24);
+        let f = 2.0 * (std::f32::consts::PI * fc).sin();
+        let q = (1.0 - self.resonance * 0.9).clamp(0.05, 1.0);
 
         self.low += f * self.band;
         let high = input - self.low - q * self.band;
@@ -597,7 +600,12 @@ impl AudioEngine {
         // Update SFX queue
         self.update_sfx(dt);
 
-        // Store for macroquad playback
+        // Master gain + clamp so the mix sits in [-1, 1] for playback.
+        for s in output.iter_mut() {
+            *s = (*s * 0.4).clamp(-1.0, 1.0);
+        }
+
+        // Store for playback
         self.buffer = output;
         self.buffer_pos = 0;
     }
@@ -1212,20 +1220,26 @@ pub fn init_audio_for_phase(engine: &mut AudioEngine, phase: MusicPhase) {
     engine.play_music(track);
 }
 
-/// Advance the audio engine one step: switch music on phase change, then
-/// generate samples and process the SFX queue.
-pub fn update_audio(engine: &mut AudioEngine, dt: f32, phase: MusicPhase) {
-    static mut LAST_PHASE: Option<MusicPhase> = None;
-    let phase_changed = unsafe {
-        let changed = LAST_PHASE != Some(phase);
-        LAST_PHASE = Some(phase);
-        changed
+/// Switch background music if the phase changed since the last call.
+///
+/// Sample generation is driven by the platform: the CPAL callback on desktop,
+/// or the game loop on the web.
+pub fn set_music_phase(engine: &mut AudioEngine, phase: MusicPhase) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST_PHASE: AtomicU8 = AtomicU8::new(255);
+
+    let code = match phase {
+        MusicPhase::Ready => 0,
+        MusicPhase::Approach => 1,
+        MusicPhase::Surface => 2,
+        MusicPhase::Reactor => 3,
+        MusicPhase::Escape => 4,
+        MusicPhase::Bonus => 5,
+        MusicPhase::GameOver => 6,
+        MusicPhase::Victory => 7,
     };
 
-    if phase_changed {
+    if LAST_PHASE.swap(code, Ordering::Relaxed) != code {
         init_audio_for_phase(engine, phase);
     }
-
-    engine.generate_samples(dt);
-    engine.update_sfx(dt);
 }

@@ -16,12 +16,9 @@
 //! come later.
 
 use macroquad::prelude::*;
-
-use crate::game::audio::{MusicPhase, SfxType};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::game::audio::{update_audio, AudioEngine};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+
+use crate::game::audio::{set_music_phase, AudioEngine, MusicPhase, SfxType};
 use crate::game::rng::{Rng, RngState};
 use crate::game::theme;
 
@@ -304,49 +301,62 @@ struct Burst {
 
 // --- audio -----------------------------------------------------------------
 
-/// Audio facade. On the desktop it drives the SID synth through CPAL; on the web
-/// there is no output yet, so the calls are no-ops.
+#[cfg(target_arch = "wasm32")]
+extern "C" {
+    /// Provided by `web/index.html`: push generated mono samples to Web Audio.
+    fn js_audio_push(ptr: *const f32, len: usize);
+}
+
+/// Audio facade. On desktop the SID synth is streamed through CPAL; on the web
+/// the game loop generates samples and hands them to Web Audio.
 struct Audio {
-    #[cfg(not(target_arch = "wasm32"))]
     engine: Arc<Mutex<AudioEngine>>,
     #[cfg(not(target_arch = "wasm32"))]
     output: Option<crate::game::audio_output::AudioOutput>,
 }
 
 impl Audio {
-    #[cfg(not(target_arch = "wasm32"))]
     fn new() -> Self {
         let engine = Arc::new(Mutex::new(AudioEngine::new()));
-        let output = crate::game::audio_output::AudioOutput::new(Arc::clone(&engine)).ok();
-        Self { engine, output }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let output = crate::game::audio_output::AudioOutput::new(Arc::clone(&engine)).ok();
+            Self { engine, output }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self { engine }
+        }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn new() -> Self {
-        Self {}
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     fn sfx(&self, sfx: SfxType) {
         if let Ok(mut engine) = self.engine.lock() {
             engine.play_sfx(sfx);
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn sfx(&self, _sfx: SfxType) {}
-
     #[cfg(not(target_arch = "wasm32"))]
-    fn update(&self, dt: f32, phase: MusicPhase) {
+    fn update(&self, _dt: f32, phase: MusicPhase) {
         if let Some(output) = &self.output {
-            output.update_engine(dt, phase);
+            output.update_engine(phase);
         } else if let Ok(mut engine) = self.engine.lock() {
-            update_audio(&mut engine, dt, phase);
+            set_music_phase(&mut engine, phase);
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn update(&self, _dt: f32, _phase: MusicPhase) {}
+    fn update(&self, dt: f32, phase: MusicPhase) {
+        if let Ok(mut engine) = self.engine.lock() {
+            set_music_phase(&mut engine, phase);
+            engine.generate_samples(dt);
+            let samples = engine.get_buffer();
+            if !samples.is_empty() {
+                unsafe {
+                    js_audio_push(samples.as_ptr(), samples.len());
+                }
+            }
+        }
+    }
 }
 
 // --- the Manta -------------------------------------------------------------

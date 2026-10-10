@@ -19,8 +19,13 @@ The gameplay core is being rebuilt to match the original's structure.
 - Drone ports and a landing runway (visual scaffolding).
 - SID-style synth engine (`src/game/audio.rs`), ready to wire in.
 
+**Done — Phase 2: combat layer**
+- Fighter waves, elite hunters and parked fighters that shoot back
+- Indestructible homing drones released by defence ports
+- Score, extra Manta every 10,000 points, explosion bursts and screen shake
+- SID-style synth streamed through CPAL on desktop and Web Audio in the browser
+
 **Next**
-- Phase 2: fighter waves, indestructible pursuer drones from the ports, audio.
 - Phase 3: "Land Now!" → runway landing → fuel-rod timing minigame → takeoff.
 - Phase 4: the fifteen dreadnoughts and difficulty tuning.
 

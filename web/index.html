@@ -106,6 +106,53 @@
                 }
             }, 100);
 
+            // --- Web Audio bridge ---------------------------------------
+            // Rust pushes generated SID samples through env.js_audio_push; we
+            // schedule them back-to-back on a Web Audio context. The context is
+            // created lazily and resumed on the first user gesture.
+            (function () {
+                const SAMPLE_RATE = 44100;
+                let ctx = null;
+                let nextTime = 0;
+                window.__uriniumAudio = { pushes: 0, samples: 0, peak: 0, state: () => (ctx ? ctx.state : 'none') };
+
+                function ensure() {
+                    if (ctx) return;
+                    const Ctx = window.AudioContext || window.webkitAudioContext;
+                    if (!Ctx) return;
+                    ctx = new Ctx({ sampleRate: SAMPLE_RATE });
+                    nextTime = ctx.currentTime + 0.08;
+                }
+                function resume() {
+                    if (ctx && ctx.state === 'suspended') ctx.resume();
+                }
+                window.addEventListener('pointerdown', resume);
+                window.addEventListener('keydown', resume);
+
+                importObject.env.js_audio_push = function (ptr, len) {
+                    ensure();
+                    if (!ctx || len === 0 || !wasm_memory) return;
+                    const samples = new Float32Array(wasm_memory.buffer, ptr, len);
+                    const buffer = ctx.createBuffer(1, len, SAMPLE_RATE);
+                    buffer.copyToChannel(samples, 0);
+                    const node = ctx.createBufferSource();
+                    node.buffer = buffer;
+                    node.connect(ctx.destination);
+                    const now = ctx.currentTime;
+                    if (nextTime < now + 0.02) nextTime = now + 0.02;
+                    node.start(nextTime);
+                    nextTime += len / SAMPLE_RATE;
+                    let peak = 0;
+                    for (let i = 0; i < len; i += 8) {
+                        const v = Math.abs(samples[i]);
+                        if (v > peak) peak = v;
+                    }
+                    window.__uriniumAudio.peak = Math.max(window.__uriniumAudio.peak, peak);
+                    window.__uriniumAudio.pushes++;
+                    window.__uriniumAudio.samples += len;
+                };
+            })();
+
             try {
                 load('urinium.wasm');
             } catch (e) {
