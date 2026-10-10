@@ -861,6 +861,40 @@ fn heavy_bar(
     p
 }
 
+/// A solo bar: lead entries are `(step, frequency, bend_target, beats)`, played
+/// over a sparse power-chord backing so the lead stands out.
+fn solo_bar(
+    lead_line: &[(usize, f32, Option<f32>, f32)],
+    bass_root: f32,
+    chugs: &[usize],
+) -> Pattern {
+    let mut p = Pattern::new(16);
+    p.step_len = 0.25;
+    p.loop_pattern = false;
+    for &(step, freq, bend, beats) in lead_line {
+        if freq > 0.0 && step < 16 {
+            p.set_note(step, Note {
+                frequency: freq,
+                duration: beats,
+                voice: 0,
+                waveform: Waveform::Sawtooth,
+                pulse_width: None,
+                slide_to: bend,
+            });
+        }
+    }
+    for i in (0..16).step_by(2) {
+        let f = if i == 8 { bass_root * 2.0 } else { bass_root };
+        p.set_note(i, bass(f, 0.4));
+    }
+    for &s in chugs {
+        if s < 16 {
+            p.set_note(s, rhythm(bass_root * 2.0, 0.18));
+        }
+    }
+    p
+}
+
 /// Create title music (slow heavy anthem)
 pub fn create_title_music() -> MusicTrack {
     // Original heavy anthem in E minor, 92 BPM.
@@ -954,13 +988,40 @@ pub fn create_surface_music() -> MusicTrack {
     // Build back in.
     let build = heavy_bar(&[(12, notes::B4, None)], 1.0, notes::E2, &[0, 4, 8, 10, 12, 13, 14, 15]);
 
-    track.add_pattern(em);    // 0
-    track.add_pattern(em2);   // 1
-    track.add_pattern(c);     // 2
-    track.add_pattern(d);     // 3
-    track.add_pattern(brk);   // 4
-    track.add_pattern(build); // 5
-    track.pattern_order = vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 3, 3];
+    // Lead solo: ascending phrase, high bend, descending shred, climax.
+    let solo1 = solo_bar(&[
+        (0, notes::E4, None, 0.5), (2, notes::G4, None, 0.5), (3, notes::A4, None, 0.5),
+        (4, notes::B4, Some(notes::D5), 1.0), (6, notes::A4, None, 0.5), (7, notes::G4, None, 0.5),
+        (8, notes::E4, None, 0.5), (10, notes::G4, None, 0.5), (11, notes::A4, None, 0.5),
+        (12, notes::B4, None, 0.5), (13, notes::D5, None, 0.5), (14, notes::B4, Some(notes::D5), 1.0),
+    ], notes::E2, &[0, 8]);
+    let solo2 = solo_bar(&[
+        (0, notes::G5, None, 0.5), (2, notes::E5, None, 0.5), (4, notes::D5, Some(notes::E5), 2.0),
+        (8, notes::B4, None, 0.5), (9, notes::A4, None, 0.5), (10, notes::G4, None, 0.5),
+        (12, notes::A4, Some(notes::B4), 1.5),
+    ], notes::C2, &[0, 4, 8, 12]);
+    let solo3 = solo_bar(&[
+        (0, notes::E5, None, 0.25), (1, notes::D5, None, 0.25), (2, notes::B4, None, 0.25), (3, notes::A4, None, 0.25),
+        (4, notes::G4, None, 0.25), (5, notes::E4, None, 0.25), (6, notes::D4, None, 0.25), (7, notes::E4, None, 0.25),
+        (8, notes::G4, None, 0.5), (10, notes::A4, None, 0.5), (12, notes::B4, None, 0.5), (14, notes::D5, None, 0.5),
+    ], notes::D2, &[0, 8]);
+    let solo4 = solo_bar(&[
+        (0, notes::E5, Some(notes::G5), 2.5), (6, notes::D5, None, 0.5),
+        (8, notes::B4, None, 0.5), (10, notes::E5, None, 0.5), (12, notes::G5, Some(notes::A5), 2.0),
+    ], notes::E2, &[0, 4, 8, 12]);
+
+    track.add_pattern(em);     // 0
+    track.add_pattern(em2);    // 1
+    track.add_pattern(c);      // 2
+    track.add_pattern(d);      // 3
+    track.add_pattern(brk);    // 4
+    track.add_pattern(build);  // 5
+    track.add_pattern(solo1);  // 6
+    track.add_pattern(solo2);  // 7
+    track.add_pattern(solo3);  // 8
+    track.add_pattern(solo4);  // 9
+    // verse, chorus, verse, chorus, breakdown+build, SOLO, final chorus
+    track.pattern_order = vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 3, 3];
     track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
     track
 }
