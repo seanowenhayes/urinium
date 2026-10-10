@@ -377,6 +377,9 @@ pub struct MusicTrack {
     pub current_row: usize,
     pub row_timer: f32,
     pub arpeggios: [Option<Arpeggio>; 3],
+    /// Rows remaining before each voice is released.
+    gate_rows: [f32; 3],
+    gate_active: [bool; 3],
 }
 
 impl MusicTrack {
@@ -390,6 +393,8 @@ impl MusicTrack {
             current_row: 0,
             row_timer: 0.0,
             arpeggios: [None, None, None],
+            gate_rows: [0.0; 3],
+            gate_active: [false; 3],
         }
     }
 
@@ -405,14 +410,35 @@ impl MusicTrack {
         }
     }
 
-    /// Update sequencer and return voice events (voice_idx, note_freq, gate_on)
+    /// Update the sequencer. Notes are triggered only when the row advances
+    /// (previously they were retriggered every call, machine-gunning the
+    /// envelope), and each note is released after its duration.
     pub fn update(&mut self, dt: f32, sid: &mut SidChip) -> Vec<(usize, f32, bool)> {
         let mut events = Vec::new();
         self.row_timer += dt;
 
         let row_duration = 60.0 / self.bpm / self.rows_per_beat;
-        if self.row_timer >= row_duration {
+        if row_duration <= 0.0 {
+            return events;
+        }
+
+        // Cap catch-up so a long stall can't spin through the whole song.
+        let mut steps = 0;
+        while self.row_timer >= row_duration && steps < 16 {
             self.row_timer -= row_duration;
+            steps += 1;
+
+            // Release voices whose gate has expired.
+            for v in 0..3 {
+                if self.gate_active[v] {
+                    self.gate_rows[v] -= 1.0;
+                    if self.gate_rows[v] <= 0.0 {
+                        sid.voices[v].note_off();
+                        self.gate_active[v] = false;
+                    }
+                }
+            }
+
             self.current_row += 1;
 
             // Check pattern end
@@ -427,36 +453,35 @@ impl MusicTrack {
                         // Loop song
                         self.current_pattern = 0;
                         self.current_row = 0;
-                    }
-                }
-            }
-        }
-
-        // Check for new notes at current row
-        if let Some(pattern_idx) = self.pattern_order.get(self.current_pattern).copied() {
-            if let Some(pattern) = self.patterns.get(pattern_idx) {
-                if let Some(note) = pattern.steps.get(self.current_row).and_then(|n| *n) {
-                    let voice = &mut sid.voices[note.voice];
-                    let freq = if let Some(arp) = &mut self.arpeggios[note.voice] {
-                        let offset = arp.tick(dt, self.bpm);
-                        note.frequency * 2.0_f32.powf(offset as f32 / 12.0)
                     } else {
-                        note.frequency
-                    };
-                    voice.note_on(freq);
-                    if let Some(wf) = Some(note.waveform) {
-                        voice.set_waveform(wf);
+                        self.current_row = 0;
                     }
-                    if let Some(pw) = note.pulse_width {
-                        voice.set_pulse_width(pw);
+                }
+            }
+
+            // Trigger notes at the new row
+            if let Some(pattern_idx) = self.pattern_order.get(self.current_pattern).copied() {
+                if let Some(pattern) = self.patterns.get(pattern_idx) {
+                    if let Some(note) = pattern.steps.get(self.current_row).and_then(|n| *n) {
+                        let voice = &mut sid.voices[note.voice];
+                        let freq = if let Some(arp) = &mut self.arpeggios[note.voice] {
+                            let offset = arp.tick(row_duration, self.bpm);
+                            note.frequency * 2.0_f32.powf(offset as f32 / 12.0)
+                        } else {
+                            note.frequency
+                        };
+                        voice.note_on(freq);
+                        voice.set_waveform(note.waveform);
+                        if let Some(pw) = note.pulse_width {
+                            voice.set_pulse_width(pw);
+                        }
+                        self.gate_rows[note.voice] = (note.duration * self.rows_per_beat).max(1.0);
+                        self.gate_active[note.voice] = true;
+                        events.push((note.voice, freq, true));
                     }
-                    events.push((note.voice, freq, true));
                 }
             }
         }
-
-        // Handle note offs (simplified: notes last one row)
-        // In a real tracker, you'd have explicit note-offs
 
         events
     }
@@ -748,37 +773,71 @@ pub mod notes {
     pub const C6: f32 = 1046.50;
 }
 
-/// Create title music (upbeat Hubbard-style)
+// --- chiptune rock helpers -------------------------------------------------
+
+fn lead(freq: f32, beats: f32) -> Note {
+    Note { frequency: freq, duration: beats, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None }
+}
+
+fn bass(freq: f32, beats: f32) -> Note {
+    Note { frequency: freq, duration: beats, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
+}
+
+fn kick() -> Note {
+    Note { frequency: 55.0, duration: 0.2, voice: 2, waveform: Waveform::Triangle, pulse_width: None, slide_to: None }
+}
+
+fn snare() -> Note {
+    Note { frequency: 220.0, duration: 0.2, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }
+}
+
+fn hat() -> Note {
+    Note { frequency: 6000.0, duration: 0.1, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }
+}
+
+/// One bar of a driving rock groove: a lead riff on voice 0, eighth-note bass on
+/// voice 1 (octave up on beat 3), and kick/snare/hat on voice 2. A lead entry of
+/// `0.0` is a rest. Bars do not loop individually so a song is a sequence of them.
+fn rock_bar(lead_line: &[(usize, f32)], lead_beats: f32, bass_root: f32) -> Pattern {
+    let mut p = Pattern::new(16);
+    p.step_len = 0.25;
+    p.loop_pattern = false;
+    for &(step, freq) in lead_line {
+        if freq > 0.0 {
+            p.set_note(step, lead(freq, lead_beats));
+        }
+    }
+    for i in (0..16).step_by(2) {
+        let f = if i == 8 { bass_root * 2.0 } else { bass_root };
+        p.set_note(i, bass(f, 0.45));
+    }
+    for i in 0..16 {
+        match i % 8 {
+            0 => { p.set_note(i, kick()); }
+            4 => { p.set_note(i, snare()); }
+            2 | 6 => { p.set_note(i, hat()); }
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Create title music (mid-tempo rock anthem)
 pub fn create_title_music() -> MusicTrack {
-    let mut track = MusicTrack::new(140.0);
+    // Original anthemic theme in E minor, held lead notes over a rock beat.
+    let mut track = MusicTrack::new(126.0);
+    track.rows_per_beat = 4.0;
 
-    // Pattern 0: Main theme (16 steps)
-    let mut pat0 = Pattern::new(16);
-    pat0.step_len = 0.25;
-    // Voice 0: Lead (pulse, arpeggio)
-    pat0.set_note(0, Note { frequency: notes::C4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(2, Note { frequency: notes::E4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(4, Note { frequency: notes::G4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(6, Note { frequency: notes::C5, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(8, Note { frequency: notes::B4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(10, Note { frequency: notes::G4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(12, Note { frequency: notes::E4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    pat0.set_note(14, Note { frequency: notes::D4, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-    // Voice 1: Bass (sawtooth)
-    pat0.set_note(0, Note { frequency: notes::C2, duration: 1.0, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    pat0.set_note(4, Note { frequency: notes::F2, duration: 1.0, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    pat0.set_note(8, Note { frequency: notes::G2, duration: 1.0, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    pat0.set_note(12, Note { frequency: notes::C3, duration: 1.0, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    // Voice 2: Drums (noise)
-    pat0.set_note(0, Note { frequency: 100.0, duration: 0.25, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
-    pat0.set_note(4, Note { frequency: 100.0, duration: 0.25, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
-    pat0.set_note(8, Note { frequency: 100.0, duration: 0.25, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
-    pat0.set_note(12, Note { frequency: 100.0, duration: 0.25, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
-    track.add_pattern(pat0);
+    let em = rock_bar(&[(0, notes::E4), (4, notes::B4), (6, notes::A4), (8, notes::G4), (12, notes::E4)], 1.4, notes::E2);
+    let c = rock_bar(&[(0, notes::C5), (4, notes::B4), (8, notes::G4), (12, notes::E4)], 1.4, notes::C2);
+    let g = rock_bar(&[(0, notes::G4), (4, notes::D5), (8, notes::B4), (12, notes::G4)], 1.4, notes::G2);
+    let d = rock_bar(&[(0, notes::D5), (4, notes::A4), (8, notes::FS4), (12, notes::D5)], 1.4, notes::D2);
 
-    track.pattern_order = vec![0, 0, 0, 0]; // Loop 4x
-    track.set_arpeggio(0, Arpeggio::new(vec![0, 4, 7, 12], 4.0)); // Major chord arp
-
+    track.add_pattern(em); // 0
+    track.add_pattern(c);  // 1
+    track.add_pattern(g);  // 2
+    track.add_pattern(d);  // 3
+    track.pattern_order = vec![0, 1, 2, 3, 0, 1, 3, 3];
     track
 }
 
@@ -812,39 +871,22 @@ pub fn create_approach_music() -> MusicTrack {
     track
 }
 
-/// Create surface assault music (fast, aggressive)
+/// Create surface assault music (fast, driving rock)
 pub fn create_surface_music() -> MusicTrack {
-    let mut track = MusicTrack::new(160.0);
+    // Original driving riff in E minor over i - VI - III - VII.
+    let mut track = MusicTrack::new(152.0);
+    track.rows_per_beat = 4.0;
 
-    let mut pat0 = Pattern::new(16);
-    pat0.step_len = 0.25;
-    // Voice 0: Fast arpeggio lead
-    let lead_notes = [notes::C5, notes::E5, notes::G5, notes::C6, notes::B5, notes::G5, notes::E5, notes::D5,
-                      notes::C5, notes::DS5, notes::F5, notes::A5, notes::GS5, notes::F5, notes::DS5, notes::C5];
-    for (i, &freq) in lead_notes.iter().enumerate() {
-        pat0.set_note(i, Note { frequency: freq, duration: 0.25, voice: 0, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    }
-    // Voice 1: Driving bass
-    let bass_notes = [notes::C2, notes::C2, notes::G1, notes::G1, notes::F1, notes::F1, notes::G1, notes::G1,
-                      notes::C2, notes::C2, notes::G1, notes::G1, notes::F1, notes::F1, notes::G1, notes::G1];
-    for (i, &freq) in bass_notes.iter().enumerate() {
-        pat0.set_note(i, Note { frequency: freq, duration: 0.5, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    }
-    // Voice 2: Drum pattern (kick/snare/hihat)
-    for i in 0..16 {
-        if i % 4 == 0 {
-            pat0.set_note(i, Note { frequency: 60.0, duration: 0.2, voice: 2, waveform: Waveform::Triangle, pulse_width: None, slide_to: None }); // Kick
-        }
-        if i % 4 == 2 {
-            pat0.set_note(i, Note { frequency: 200.0, duration: 0.15, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }); // Snare
-        }
-        if i % 2 == 0 {
-            pat0.set_note(i, Note { frequency: 4000.0, duration: 0.05, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }); // Hihat
-        }
-    }
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0, 0, 0, 0];
-    track.set_arpeggio(0, Arpeggio::new(vec![0, 3, 7, 10, 12], 8.0)); // Minor 7 arp fast
+    let em = rock_bar(&[(0, notes::E4), (2, notes::E4), (4, notes::G4), (6, notes::E4), (8, notes::A4), (10, notes::G4), (12, notes::E4), (14, notes::D4)], 0.4, notes::E2);
+    let c = rock_bar(&[(0, notes::C4), (2, notes::C4), (4, notes::E4), (6, notes::C4), (8, notes::G4), (10, notes::E4), (12, notes::D4), (14, notes::C4)], 0.4, notes::C2);
+    let g = rock_bar(&[(0, notes::G4), (2, notes::G4), (4, notes::B4), (6, notes::G4), (8, notes::D5), (10, notes::B4), (12, notes::G4), (14, notes::A4)], 0.4, notes::G2);
+    let d = rock_bar(&[(0, notes::D5), (2, notes::D5), (4, notes::A4), (6, notes::D5), (8, notes::FS4), (10, notes::A4), (12, notes::D5), (14, notes::E5)], 0.4, notes::D2);
+
+    track.add_pattern(em); // 0
+    track.add_pattern(c);  // 1
+    track.add_pattern(g);  // 2
+    track.add_pattern(d);  // 3
+    track.pattern_order = vec![0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 3, 3];
     track
 }
 
