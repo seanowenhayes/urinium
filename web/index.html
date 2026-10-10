@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Urinium - Uridium Remake</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body {
+            width: 100%;
+            height: 100%;
+            background: #000;
+            overflow: hidden;
+            font-family: 'Courier New', monospace;
+            color: #0f0;
+        }
+        body {
+            display: flex;
+            flex-direction: column;
+        }
+        #game-container {
+            flex: 1 1 auto;
+            min-height: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        canvas {
+            display: block;
+            width: 960px;
+            height: 600px;
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+            touch-action: none;
+            outline: none;
+            transform-origin: center center;
+        }
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            z-index: 10;
+        }
+        #loading.hidden { display: none; }
+        .blink { animation: blink 1s infinite; }
+        @keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
+        h1 { font-size: 24px; margin-bottom: 10px; text-shadow: 0 0 10px #0f0; }
+        .error { color: #f44; padding: 20px; }
+        .controls {
+            flex: 0 0 auto;
+            padding: 4px 8px 6px;
+            font-size: 12px;
+            color: #888;
+            text-align: center;
+            background: #050505;
+        }
+        .controls kbd {
+            background: #222; border: 1px solid #444;
+            padding: 2px 6px; border-radius: 3px; margin: 0 2px;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container">
+        <!-- Pixel-art canvas is kept at the native 960x600 and scaled with CSS. -->
+        <canvas id="glcanvas" width="960" height="600" tabindex="1"></canvas>
+    </div>
+    <div id="loading"><h1>URINIUM</h1><p class="blink">LOADING...</p></div>
+    <div class="controls">
+        <p><kbd>←</kbd><kbd>→</kbd> Roll | <kbd>↑</kbd><kbd>↓</kbd> Pitch | <kbd>Space</kbd> Fire |
+           <kbd>Space</kbd>+<kbd>↑</kbd> Afterburner | <kbd>Space</kbd>+<kbd>↓</kbd> Retro |
+           <kbd>Space</kbd>+<kbd>←/→</kbd> Barrel Roll</p>
+    </div>
+
+    <!-- Standard macroquad/miniquad web loader. -->
+    <!-- The bundle's optional quad_net plugin assigns an undeclared global in
+         strict mode, which throws; pre-declaring it keeps the console clean. -->
+    <script>window.register_plugin = function () {};</script>
+    <script src="mq_js_bundle.js"></script>
+    <script>
+        (function () {
+            const gameCanvas = document.getElementById('glcanvas');
+            const loading = document.getElementById('loading');
+            const container = document.getElementById('game-container');
+
+            // Scale the fixed 960x600 bitmap to fit its container without changing
+            // the canvas backing size (the game assumes a 960x600 coordinate space).
+            function fitCanvas() {
+                const scale = Math.min(container.clientWidth / 960, container.clientHeight / 600);
+                gameCanvas.style.transform = 'scale(' + scale + ')';
+            }
+            window.addEventListener('resize', fitCanvas);
+            fitCanvas();
+
+            // Keep keyboard focus on the canvas.
+            gameCanvas.addEventListener('mousedown', () => gameCanvas.focus());
+            window.addEventListener('load', () => gameCanvas.focus());
+
+            // Hide the loading overlay once the wasm exports are live.
+            const readyTimer = setInterval(() => {
+                if (window.wasm_exports) {
+                    loading.classList.add('hidden');
+                    clearInterval(readyTimer);
+                }
+            }, 100);
+
+            try {
+                load('urinium.wasm');
+            } catch (e) {
+                console.error(e);
+                loading.innerHTML = '<div class="error">Failed to start: ' + e.message + '</div>';
+            }
+        })();
+    </script>
+</body>
+</html>
