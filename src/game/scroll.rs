@@ -1,22 +1,29 @@
-//! Phase 1 vertical slice: authentic Uridium-style scrolling gameplay.
+//! Uridium-style scrolling gameplay (Urinium).
 //!
-//! This is a self-contained reimplementation of the original's core loop:
+//! Core loop, faithful to the original's structure:
 //!
 //! * The Manta flies at a fixed altitude over a long dreadnought hull.
-//! * `Up`/`Down` move it vertically on screen; `Left`/`Right` are a throttle
-//!   (the hull scrolls underneath, in either direction).
-//! * Holding against the direction of travel past the minimum speed triggers a
-//!   **backward roll** (reverse + brief invulnerability).
+//! * `Up`/`Down` move it vertically; `Left`/`Right` are a throttle (the hull
+//!   scrolls underneath, in either direction).
+//! * Holding against travel past the minimum speed triggers a **backward roll**
+//!   (reverse + brief invulnerability).
 //! * `Fire` shoots; `Fire` + `Up`/`Down` performs a **90 degree roll**, going
-//!   edge-on so the Manta fits through narrow gaps.
-//! * The hull is full of walls, destroyable surface fittings and (later) drone
-//!   ports, ending in a landing runway.
+//!   edge-on so the Manta fits through narrow slits.
+//! * Fighters attack in waves, elite fighters hunt you down, and flashing drone
+//!   ports release **indestructible** homing drones you must outfly.
 //!
-//! The old 3D arena game is intentionally left untouched in `state.rs` so the
-//! two can be compared.
+//! Phase 2 adds the combat layer; the landing sequence and the fifteen levels
+//! come later.
 
 use macroquad::prelude::*;
+
+use crate::game::audio::{MusicPhase, SfxType};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::game::audio::{update_audio, AudioEngine};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
 use crate::game::rng::{Rng, RngState};
+use crate::game::theme;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -35,7 +42,7 @@ const HULL_BOTTOM: f32 = 174.0;
 /// Where the Manta sits on screen while the world scrolls beneath it.
 const PLAYER_SCREEN_X: f32 = 140.0;
 
-// Player tuning (units are logical pixels per second).
+// Player tuning (logical pixels per second).
 const MAX_SPEED: f32 = 185.0;
 const ACCEL: f32 = 540.0;
 const CRUISE: f32 = 95.0;
@@ -48,6 +55,8 @@ const MANTA_HALF_W: f32 = 8.0;
 const MANTA_HALF_H: f32 = 5.0;
 const MANTA_EDGE_HALF_W: f32 = 8.0;
 const MANTA_EDGE_HALF_H: f32 = 2.0;
+
+const EXTRA_LIFE_INTERVAL: u32 = 10_000;
 
 // ---------------------------------------------------------------------------
 // Palette
@@ -76,6 +85,14 @@ fn point_in_rect(x: f32, y: f32, r: Rect2) -> bool {
     x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
 }
 
+fn circle_hits_rect(cx: f32, cy: f32, cr: f32, r: Rect2) -> bool {
+    let nx = cx.clamp(r.0, r.0 + r.2);
+    let ny = cy.clamp(r.1, r.1 + r.3);
+    let dx = cx - nx;
+    let dy = cy - ny;
+    dx * dx + dy * dy <= cr * cr
+}
+
 // ---------------------------------------------------------------------------
 // Entities
 // ---------------------------------------------------------------------------
@@ -87,11 +104,13 @@ struct Star {
     b: f32,
 }
 
+/// A moving shot. Used for the Manta's laser and enemy fire.
 #[derive(Clone, Copy)]
 struct Projectile {
     x: f32,
     y: f32,
     vx: f32,
+    vy: f32,
     life: f32,
 }
 
@@ -194,7 +213,143 @@ struct Level {
     targets: Vec<Target>,
     ports: Vec<DronePort>,
     runway: Rect2,
+    /// Static fighters sitting on the hull.
+    parked: Vec<(f32, f32)>,
 }
+
+// --- enemies ---------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnemyKind {
+    /// Fast fighter, attacks in waves.
+    Fighter,
+    /// Tougher lone hunter worth big points.
+    Elite,
+    /// Parked on the hull, shoots as you pass.
+    Parked,
+}
+
+impl EnemyKind {
+    fn score(self) -> u32 {
+        match self {
+            EnemyKind::Fighter => 100,
+            EnemyKind::Elite => 500,
+            EnemyKind::Parked => 100,
+        }
+    }
+
+    fn health(self) -> u32 {
+        match self {
+            EnemyKind::Elite => 2,
+            _ => 1,
+        }
+    }
+
+    fn radius(self) -> f32 {
+        match self {
+            EnemyKind::Elite => 8.0,
+            _ => 7.0,
+        }
+    }
+}
+
+struct Enemy {
+    kind: EnemyKind,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    health: u32,
+    fire_cd: f32,
+    phase: f32,
+    age: f32,
+    active: bool,
+}
+
+impl Enemy {
+    fn new(kind: EnemyKind, x: f32, y: f32, vx: f32, vy: f32, fire_cd: f32, phase: f32) -> Self {
+        Self {
+            kind,
+            x,
+            y,
+            vx,
+            vy,
+            health: kind.health(),
+            fire_cd,
+            phase,
+            age: 0.0,
+            active: true,
+        }
+    }
+}
+
+/// An indestructible homing drone released by a defence port.
+struct Drone {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    spin: f32,
+}
+
+/// A short-lived explosion ring for visual feedback.
+struct Burst {
+    x: f32,
+    y: f32,
+    life: f32,
+    max: f32,
+    big: bool,
+}
+
+// --- audio -----------------------------------------------------------------
+
+/// Audio facade. On the desktop it drives the SID synth through CPAL; on the web
+/// there is no output yet, so the calls are no-ops.
+struct Audio {
+    #[cfg(not(target_arch = "wasm32"))]
+    engine: Arc<Mutex<AudioEngine>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    output: Option<crate::game::audio_output::AudioOutput>,
+}
+
+impl Audio {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new() -> Self {
+        let engine = Arc::new(Mutex::new(AudioEngine::new()));
+        let output = crate::game::audio_output::AudioOutput::new(Arc::clone(&engine)).ok();
+        Self { engine, output }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn new() -> Self {
+        Self {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sfx(&self, sfx: SfxType) {
+        if let Ok(mut engine) = self.engine.lock() {
+            engine.play_sfx(sfx);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn sfx(&self, _sfx: SfxType) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update(&self, dt: f32, phase: MusicPhase) {
+        if let Some(output) = &self.output {
+            output.update_engine(dt, phase);
+        } else if let Ok(mut engine) = self.engine.lock() {
+            update_audio(&mut engine, dt, phase);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn update(&self, _dt: f32, _phase: MusicPhase) {}
+}
+
+// --- the Manta -------------------------------------------------------------
 
 struct Manta {
     x: f32,
@@ -235,6 +390,10 @@ impl Manta {
         };
         (self.x - hw, self.y - hh, hw * 2.0, hh * 2.0)
     }
+
+    fn radius(&self) -> f32 {
+        if self.edge_on { 3.0 } else { 7.0 }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +415,7 @@ fn build_level() -> Level {
         // Long corridor.
         Wall { x: 1550.0, y: HULL_TOP, w: 200.0, h: 30.0 },
         Wall { x: 1550.0, y: 144.0, w: 200.0, h: 30.0 },
-        // Final narrow gate before the runway.
+        // Final gate before the runway.
         Wall { x: 2000.0, y: HULL_TOP, w: 16.0, h: 70.0 },
         Wall { x: 2000.0, y: 116.0, w: 16.0, h: 58.0 },
     ];
@@ -277,8 +436,8 @@ fn build_level() -> Level {
     add(TargetKind::ToiletPaper, 860.0, 44.0, &mut seed);
     add(TargetKind::RubberDuck, 920.0, 156.0, &mut seed);
     add(TargetKind::Plunger, 1010.0, 100.0, &mut seed);
-    add(TargetKind::ToiletBrush, 1218.0, 74.0, &mut seed); // top narrow gap
-    add(TargetKind::AirFreshener, 1218.0, 126.0, &mut seed); // bottom narrow gap
+    add(TargetKind::ToiletBrush, 1218.0, 74.0, &mut seed); // top of the slit
+    add(TargetKind::AirFreshener, 1218.0, 126.0, &mut seed); // bottom of the slit
     add(TargetKind::ScrubberBot, 1400.0, 60.0, &mut seed);
     add(TargetKind::ToiletPaper, 1660.0, 100.0, &mut seed); // in corridor
     add(TargetKind::RubberDuck, 1820.0, 44.0, &mut seed);
@@ -293,7 +452,16 @@ fn build_level() -> Level {
 
     let runway = (2200.0, 78.0, 170.0, 44.0);
 
-    Level { name: "PORCELAIN THRONE", length, walls, targets, ports, runway }
+    // Parked fighters on the hull (worth points, shoot back).
+    let parked = vec![
+        (560.0, 138.0),
+        (980.0, 60.0),
+        (1218.0, 100.0),
+        (1660.0, 150.0),
+        (1880.0, 90.0),
+    ];
+
+    Level { name: theme::theme_for(0).name, length, walls, targets, ports, runway, parked }
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +472,12 @@ pub struct ScrollGame {
     level: Level,
     manta: Manta,
     projectiles: Vec<Projectile>,
+    enemy_shots: Vec<Projectile>,
+    enemies: Vec<Enemy>,
+    drones: Vec<Drone>,
+    bursts: Vec<Burst>,
     stars: Vec<Star>,
+    audio: Audio,
     camera_x: f32,
     acc: f32,
     last: f64,
@@ -315,6 +488,9 @@ pub struct ScrollGame {
     started: bool,
     debug: bool,
     msg: Option<(String, f32)>,
+    wave_timer: f32,
+    elite_timer: f32,
+    drone_timer: f32,
 }
 
 impl ScrollGame {
@@ -334,7 +510,12 @@ impl ScrollGame {
             level,
             manta: Manta::new(40.0, (HULL_TOP + HULL_BOTTOM) * 0.5),
             projectiles: Vec::new(),
+            enemy_shots: Vec::new(),
+            enemies: Vec::new(),
+            drones: Vec::new(),
+            bursts: Vec::new(),
             stars,
+            audio: Audio::new(),
             camera_x: 0.0,
             acc: 0.0,
             last: get_time(),
@@ -345,7 +526,11 @@ impl ScrollGame {
             started: false,
             debug: false,
             msg: Some(("PRESS FIRE TO LAUNCH".to_string(), f32::INFINITY)),
+            wave_timer: 4.0,
+            elite_timer: 14.0,
+            drone_timer: 3.0,
         };
+        game.spawn_parked();
         game.update_camera();
         game
     }
@@ -374,6 +559,61 @@ impl ScrollGame {
         self.camera_x = (self.manta.x - PLAYER_SCREEN_X).clamp(0.0, max_cam);
     }
 
+    fn spawn_parked(&mut self) {
+        for &(x, y) in &self.level.parked {
+            self.enemies.push(Enemy::new(EnemyKind::Parked, x, y, 0.0, 0.0, 1.0, x * 0.01));
+        }
+    }
+
+    fn add_score(&mut self, points: u32) {
+        let before = self.score / EXTRA_LIFE_INTERVAL;
+        self.score += points;
+        self.hi = self.hi.max(self.score);
+        if self.score / EXTRA_LIFE_INTERVAL > before {
+            self.manta.lives += 1;
+            self.msg = Some(("BONUS MANTA!".to_string(), 1.6));
+            self.audio.sfx(SfxType::PickupBonus);
+        }
+    }
+
+    fn burst(&mut self, x: f32, y: f32, big: bool) {
+        self.bursts.push(Burst { x, y, life: 0.45, max: 0.45, big });
+    }
+
+    fn damage_player(&mut self) {
+        if self.manta.invuln > 0.0 {
+            return;
+        }
+        self.manta.lives = self.manta.lives.saturating_sub(1);
+        self.manta.invuln = 2.0;
+        self.shake = 7.0;
+        self.manta.speed = -self.manta.facing * 55.0;
+        self.manta.backward_roll = self.manta.backward_roll.max(0.42);
+        self.manta.x = (self.manta.x - self.manta.facing * 26.0).clamp(8.0, self.level.length - 8.0);
+        self.burst(self.manta.x, self.manta.y, true);
+        self.audio.sfx(SfxType::ExplosionMedium);
+
+        if self.manta.lives == 0 {
+            self.started = false;
+            self.msg = Some(("GAME OVER - PRESS FIRE".to_string(), f32::INFINITY));
+            self.manta = Manta::new(40.0, (HULL_TOP + HULL_BOTTOM) * 0.5);
+            self.projectiles.clear();
+            self.enemy_shots.clear();
+            self.enemies.clear();
+            self.drones.clear();
+            self.bursts.clear();
+            self.time = 0.0;
+            self.wave_timer = 4.0;
+            self.elite_timer = 14.0;
+            self.drone_timer = 3.0;
+            self.spawn_parked();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Update
+    // -----------------------------------------------------------------------
+
     fn fixed_update(&mut self, dt: f32) {
         self.time += dt;
 
@@ -385,18 +625,18 @@ impl ScrollGame {
         let fire = is_key_down(KeyCode::Space) || is_key_down(KeyCode::LeftControl);
         let fire_pressed = is_key_pressed(KeyCode::Space) || is_key_pressed(KeyCode::LeftControl);
 
-        // F1 toggles the debug readout.
         if is_key_pressed(KeyCode::F1) {
             self.debug = !self.debug;
         }
 
-        // Wait for launch (like the original, which starts on the fire button).
+        // Wait for launch.
         if !self.started {
             if fire_pressed {
                 self.started = true;
                 self.msg = None;
                 self.time = 0.0;
             }
+            self.audio.update(dt, MusicPhase::Ready);
             return;
         }
 
@@ -418,12 +658,9 @@ impl ScrollGame {
         if self.manta.invuln > 0.0 { self.manta.invuln -= dt; }
         if self.manta.backward_roll > 0.0 { self.manta.backward_roll -= dt; }
         if self.manta.fire_cd > 0.0 { self.manta.fire_cd -= dt; }
-        if self.shake > 0.0 {
-            self.shake = (self.shake - dt * 18.0).max(0.0);
-        }
+        if self.shake > 0.0 { self.shake = (self.shake - dt * 18.0).max(0.0); }
 
         // ---- 90 degree roll (edge-on) ----
-        // Fire + Up/Down goes edge-on; can't shoot while edge-on.
         self.manta.edge_on = fire && (up || down);
 
         // ---- throttle ----
@@ -432,19 +669,18 @@ impl ScrollGame {
         if input_dir != 0.0 {
             self.manta.speed += input_dir * ACCEL * dt;
         } else {
-            // Relax toward the cruise speed in the current direction.
             let cruise = if self.manta.speed >= 0.0 { CRUISE } else { -CRUISE };
             self.manta.speed += (cruise - self.manta.speed) * (3.0 * dt).min(1.0);
         }
         self.manta.speed = self.manta.speed.clamp(-MAX_SPEED, MAX_SPEED);
 
-        // Reverse detection -> backward roll (+ brief invulnerability / altitude pop)
         if prev_speed * self.manta.speed < 0.0
             && self.manta.backward_roll <= 0.0
             && prev_speed.abs() > MIN_REVERSE_SPEED
         {
             self.manta.backward_roll = 0.42;
             self.manta.invuln = self.manta.invuln.max(0.55);
+            self.audio.sfx(SfxType::BarrelRoll);
         }
         if self.manta.speed.abs() > 1.0 {
             self.manta.facing = if self.manta.speed >= 0.0 { 1.0 } else { -1.0 };
@@ -454,10 +690,7 @@ impl ScrollGame {
         let vy = (down as i32 - up as i32) as f32;
         self.manta.y += vy * VSPEED * dt;
         self.manta.y = self.manta.y.clamp(HULL_TOP + 6.0, HULL_BOTTOM - 6.0);
-
-        // Bank visual eases toward the vertical input.
-        let target_bank = vy * 14.0;
-        self.manta.bank += (target_bank - self.manta.bank) * (8.0 * dt).min(1.0);
+        self.manta.bank += (vy * 14.0 - self.manta.bank) * (8.0 * dt).min(1.0);
 
         // ---- move ----
         self.manta.x = (self.manta.x + self.manta.speed * dt).clamp(8.0, self.level.length - 8.0);
@@ -469,84 +702,308 @@ impl ScrollGame {
             let f = self.manta.facing;
             let mx = self.manta.x;
             let my = self.manta.y;
-            self.projectiles.push(Projectile { x: mx + f * 10.0, y: my - 3.0, vx: f * PROJ_SPEED, life: 0.9 });
-            self.projectiles.push(Projectile { x: mx + f * 10.0, y: my + 3.0, vx: f * PROJ_SPEED, life: 0.9 });
+            self.projectiles.push(Projectile { x: mx + f * 10.0, y: my - 3.0, vx: f * PROJ_SPEED, vy: 0.0, life: 0.9 });
+            self.projectiles.push(Projectile { x: mx + f * 10.0, y: my + 3.0, vx: f * PROJ_SPEED, vy: 0.0, life: 0.9 });
+            self.audio.sfx(SfxType::Fire);
         }
 
-        // ---- projectiles ----
-        for p in self.projectiles.iter_mut() {
-            p.x += p.vx * dt;
-            p.life -= dt;
-        }
+        self.update_projectiles(dt);
+        self.update_enemies(dt);
+        self.update_drones(dt);
+        self.spawn_waves(dt);
+        self.resolve_collisions();
+        self.update_bursts(dt);
 
-        // projectiles vs targets
-        let mut gained = 0u32;
-        for p in self.projectiles.iter_mut() {
-            if p.life <= 0.0 { continue; }
-            for t in self.level.targets.iter_mut() {
-                if t.destroyed { continue; }
-                let dx = p.x - t.x;
-                let dy = p.y - t.y;
-                let r = t.kind.radius() + 3.0;
-                if dx * dx + dy * dy <= r * r {
-                    t.health = t.health.saturating_sub(1);
-                    if t.health == 0 {
-                        t.destroyed = true;
-                        gained += t.kind.score();
-                    }
-                    p.life = 0.0;
-                    break;
-                }
-            }
-        }
-        // projectiles vs walls
-        for p in self.projectiles.iter_mut() {
-            if p.life <= 0.0 { continue; }
-            for w in &self.level.walls {
-                if point_in_rect(p.x, p.y, w.rect()) {
-                    p.life = 0.0;
-                    break;
-                }
-            }
-        }
-        self.projectiles.retain(|p| p.life > 0.0);
-
-        if gained > 0 {
-            self.score += gained;
-            self.hi = self.hi.max(self.score);
-        }
-
-        // ---- manta vs walls ----
-        let hb = self.manta.hitbox();
-        let mut crashed = false;
-        for w in &self.level.walls {
-            if rects_overlap(hb, w.rect()) {
-                crashed = true;
-                break;
-            }
-        }
-        if crashed && self.manta.invuln <= 0.0 {
-            self.manta.lives = self.manta.lives.saturating_sub(1);
-            self.manta.invuln = 2.0;
-            self.shake = 7.0;
-            self.manta.speed = -self.manta.facing * 55.0;
-            self.manta.backward_roll = self.manta.backward_roll.max(0.42);
-            self.manta.x = (self.manta.x - self.manta.facing * 26.0).clamp(8.0, self.level.length - 8.0);
-            if self.manta.lives == 0 {
-                self.started = false;
-                self.msg = Some(("GAME OVER - PRESS FIRE".to_string(), f32::INFINITY));
-                self.manta = Manta::new(40.0, (HULL_TOP + HULL_BOTTOM) * 0.5);
-                self.projectiles.clear();
-                self.time = 0.0;
-            }
-        }
-
-        // ---- objectives ----
         if self.targets_left() == 0 {
             self.msg = Some(("LAND NOW!".to_string(), f32::INFINITY));
         }
 
         self.update_camera();
+        self.audio.update(dt, MusicPhase::Surface);
+    }
+
+    fn update_projectiles(&mut self, dt: f32) {
+        for p in self.projectiles.iter_mut() {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= dt;
+        }
+        for p in self.enemy_shots.iter_mut() {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= dt;
+        }
+        // Shots stop at walls.
+        let walls = &self.level.walls;
+        self.projectiles.retain(|p| p.life > 0.0 && !walls.iter().any(|w| point_in_rect(p.x, p.y, w.rect())));
+        self.enemy_shots.retain(|p| p.life > 0.0 && !walls.iter().any(|w| point_in_rect(p.x, p.y, w.rect())));
+    }
+
+    fn update_enemies(&mut self, dt: f32) {
+        let px = self.manta.x;
+        let py = self.manta.y;
+        let cam_l = self.camera_x - 60.0;
+        let cam_r = self.camera_x + SCREEN_W + 60.0;
+        let mut shots: Vec<(f32, f32, f32, f32)> = Vec::new();
+
+        for e in self.enemies.iter_mut() {
+            if !e.active {
+                continue;
+            }
+            e.age += dt;
+            if e.fire_cd > 0.0 {
+                e.fire_cd -= dt;
+            }
+
+            match e.kind {
+                EnemyKind::Fighter => {
+                    e.x += e.vx * dt;
+                    e.y += (e.vy + (e.age * 3.0 + e.phase).sin() * 26.0) * dt;
+                    if e.y < HULL_TOP + 8.0 {
+                        e.y = HULL_TOP + 8.0;
+                        e.vy = e.vy.abs();
+                    }
+                    if e.y > HULL_BOTTOM - 8.0 {
+                        e.y = HULL_BOTTOM - 8.0;
+                        e.vy = -e.vy.abs();
+                    }
+                    if e.fire_cd <= 0.0 && (px - e.x).abs() < 150.0 {
+                        let d = (Vec2::new(px - e.x, py - e.y)).normalize_or_zero();
+                        shots.push((e.x, e.y, d.x * 125.0, d.y * 125.0));
+                        e.fire_cd = 1.3;
+                    }
+                }
+                EnemyKind::Elite => {
+                    let desired = Vec2::new(px - e.x, py - e.y).normalize_or_zero() * 100.0;
+                    let steer = (desired - Vec2::new(e.vx, e.vy)) * (1.8 * dt);
+                    e.vx += steer.x;
+                    e.vy += steer.y;
+                    let sp = Vec2::new(e.vx, e.vy).length();
+                    if sp > 120.0 {
+                        e.vx *= 120.0 / sp;
+                        e.vy *= 120.0 / sp;
+                    }
+                    e.x += e.vx * dt;
+                    e.y += e.vy * dt;
+                    e.y = e.y.clamp(HULL_TOP + 6.0, HULL_BOTTOM - 6.0);
+                    if e.fire_cd <= 0.0 {
+                        let d = (Vec2::new(px - e.x, py - e.y)).normalize_or_zero();
+                        shots.push((e.x, e.y, d.x * 155.0, d.y * 155.0));
+                        e.fire_cd = 0.85;
+                    }
+                }
+                EnemyKind::Parked => {
+                    if e.fire_cd <= 0.0 && (px - e.x).abs() < 130.0 && (py - e.y).abs() < 80.0 {
+                        let d = (Vec2::new(px - e.x, py - e.y)).normalize_or_zero();
+                        shots.push((e.x, e.y, d.x * 115.0, d.y * 115.0));
+                        e.fire_cd = 1.6;
+                    }
+                }
+            }
+
+            if e.kind != EnemyKind::Parked && (e.x < cam_l || e.x > cam_r) {
+                e.active = false;
+            }
+        }
+
+        for (x, y, vx, vy) in shots {
+            self.enemy_shots.push(Projectile { x, y, vx, vy, life: 2.5 });
+        }
+        self.enemies.retain(|e| e.active);
+    }
+
+    fn update_drones(&mut self, dt: f32) {
+        let px = self.manta.x;
+        let py = self.manta.y;
+        for d in self.drones.iter_mut() {
+            d.life -= dt;
+            d.spin += dt * 9.0;
+            let desired = Vec2::new(px - d.x, py - d.y).normalize_or_zero() * 82.0;
+            let steer = (desired - Vec2::new(d.vx, d.vy)) * (1.3 * dt);
+            d.vx += steer.x;
+            d.vy += steer.y;
+            d.x += d.vx * dt;
+            d.y += d.vy * dt;
+            d.y = d.y.clamp(HULL_TOP + 4.0, HULL_BOTTOM - 4.0);
+        }
+        // Self-destruct with a small puff when they time out.
+        let expired: Vec<(f32, f32)> = self
+            .drones
+            .iter()
+            .filter(|d| d.life <= 0.0)
+            .map(|d| (d.x, d.y))
+            .collect();
+        for (x, y) in expired {
+            self.burst(x, y, false);
+        }
+        self.drones.retain(|d| d.life > 0.0);
+    }
+
+    fn spawn_waves(&mut self, dt: f32) {
+        self.wave_timer -= dt;
+        if self.wave_timer <= 0.0 {
+            self.wave_timer = 7.0;
+            let ahead = if self.manta.facing >= 0.0 { 1.0 } else { -1.0 };
+            let base_x = if ahead > 0.0 {
+                self.camera_x + SCREEN_W + 16.0
+            } else {
+                self.camera_x - 16.0
+            };
+            let count = (3 + (self.score / 6000).min(3)) as usize;
+            for i in 0..count {
+                let y = HULL_TOP + 22.0 + i as f32 * 26.0;
+                self.enemies.push(Enemy::new(
+                    EnemyKind::Fighter,
+                    base_x + i as f32 * 16.0 * ahead,
+                    y,
+                    -ahead * 72.0,
+                    0.0,
+                    0.6 + i as f32 * 0.15,
+                    i as f32 * 0.7,
+                ));
+            }
+        }
+
+        self.elite_timer -= dt;
+        if self.elite_timer <= 0.0 {
+            self.elite_timer = 15.0;
+            let ahead = if self.manta.facing >= 0.0 { 1.0 } else { -1.0 };
+            let x = if ahead > 0.0 { self.camera_x + SCREEN_W + 20.0 } else { self.camera_x - 20.0 };
+            self.enemies.push(Enemy::new(EnemyKind::Elite, x, self.manta.y, -ahead * 60.0, 0.0, 0.8, 0.0));
+        }
+
+        // Defence ports release homing drones when the Manta is near.
+        self.drone_timer -= dt;
+        if self.drone_timer <= 0.0 {
+            self.drone_timer = 3.5;
+            let mut released = false;
+            for p in &self.level.ports {
+                if (p.x - self.manta.x).abs() < 230.0 && self.drones.len() < 6 {
+                    self.drones.push(Drone { x: p.x, y: p.y, vx: 0.0, vy: 0.0, life: 7.0, spin: 0.0 });
+                    released = true;
+                }
+            }
+            if released {
+                self.audio.sfx(SfxType::MineWarning);
+            }
+        }
+    }
+
+    fn resolve_collisions(&mut self) {
+        let mut gained = 0u32;
+        let mut kills: Vec<(f32, f32, bool)> = Vec::new();
+
+        // Laser vs enemies and surface targets.
+        for p in self.projectiles.iter_mut() {
+            if p.life <= 0.0 {
+                continue;
+            }
+            for e in self.enemies.iter_mut() {
+                if !e.active {
+                    continue;
+                }
+                let dx = p.x - e.x;
+                let dy = p.y - e.y;
+                let r = e.kind.radius() + 2.0;
+                if dx * dx + dy * dy <= r * r {
+                    e.health = e.health.saturating_sub(1);
+                    p.life = 0.0;
+                    if e.health == 0 {
+                        e.active = false;
+                        gained += e.kind.score();
+                        kills.push((e.x, e.y, e.kind == EnemyKind::Elite));
+                    }
+                    break;
+                }
+            }
+            if p.life <= 0.0 {
+                continue;
+            }
+            for t in self.level.targets.iter_mut() {
+                if t.destroyed {
+                    continue;
+                }
+                let dx = p.x - t.x;
+                let dy = p.y - t.y;
+                let r = t.kind.radius() + 3.0;
+                if dx * dx + dy * dy <= r * r {
+                    t.health = t.health.saturating_sub(1);
+                    p.life = 0.0;
+                    if t.health == 0 {
+                        t.destroyed = true;
+                        gained += t.kind.score();
+                        kills.push((t.x, t.y, false));
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Enemy fire vs the Manta.
+        let mut player_hit = false;
+        for shot in self.enemy_shots.iter_mut() {
+            if shot.life <= 0.0 {
+                continue;
+            }
+            if circle_hits_rect(shot.x, shot.y, 2.0, self.manta.hitbox()) {
+                shot.life = 0.0;
+                player_hit = true;
+            }
+        }
+        self.enemy_shots.retain(|s| s.life > 0.0);
+
+        // Enemy fighters vs the Manta.
+        for e in self.enemies.iter_mut() {
+            if !e.active {
+                continue;
+            }
+            let dx = e.x - self.manta.x;
+            let dy = e.y - self.manta.y;
+            let r = e.kind.radius() + self.manta.radius();
+            if dx * dx + dy * dy <= r * r {
+                e.active = false;
+                kills.push((e.x, e.y, false));
+                player_hit = true;
+            }
+        }
+
+        // Drones vs the Manta (they explode on contact).
+        for d in self.drones.iter_mut() {
+            let dx = d.x - self.manta.x;
+            let dy = d.y - self.manta.y;
+            let r = 6.0 + self.manta.radius();
+            if dx * dx + dy * dy <= r * r {
+                d.life = 0.0;
+                player_hit = true;
+            }
+        }
+        self.drones.retain(|d| d.life > 0.0);
+
+        // Manta vs walls.
+        let hb = self.manta.hitbox();
+        if self.level.walls.iter().any(|w| rects_overlap(hb, w.rect())) {
+            player_hit = true;
+        }
+
+        if !kills.is_empty() {
+            for (x, y, big) in kills {
+                self.burst(x, y, big);
+            }
+            self.audio.sfx(SfxType::ExplosionSmall);
+        }
+        if gained > 0 {
+            self.add_score(gained);
+        }
+        if player_hit {
+            self.damage_player();
+        }
+    }
+
+    fn update_bursts(&mut self, dt: f32) {
+        for b in self.bursts.iter_mut() {
+            b.life -= dt;
+        }
+        self.bursts.retain(|b| b.life > 0.0);
     }
 
     // -----------------------------------------------------------------------
@@ -565,8 +1022,7 @@ impl ScrollGame {
         };
         set_camera(&camera);
 
-        // Stars live in screen space and stay put while the hull scrolls,
-        // recreating the original's fake-parallax illusion.
+        // Stars stay put while the hull scrolls (the original's fake parallax).
         for s in &self.stars {
             let c = Color::new(s.b, s.b, s.b * 0.95, 1.0);
             draw_rectangle(s.x, s.y, 1.0, 1.0, c);
@@ -594,8 +1050,23 @@ impl ScrollGame {
                 self.draw_target(t, ox, oy);
             }
         }
+        for e in &self.enemies {
+            self.draw_enemy(e, ox, oy);
+        }
+        for d in &self.drones {
+            self.draw_drone(d, ox, oy);
+        }
         for p in &self.projectiles {
             draw_rectangle(p.x - ox - 1.0, p.y - oy - 1.0, 4.0, 2.0, YELLOW);
+        }
+        for p in &self.enemy_shots {
+            draw_circle(p.x - ox, p.y - oy, 1.6, Color::new(1.0, 0.35, 0.3, 1.0));
+        }
+        for b in &self.bursts {
+            let t = 1.0 - b.life / b.max;
+            let r = t * if b.big { 16.0 } else { 9.0 };
+            let a = 1.0 - t;
+            draw_circle_lines(b.x - ox, b.y - oy, r, 2.0, Color::new(1.0, 0.8 * a + 0.2, 0.1, a));
         }
         self.draw_manta(ox, oy);
 
@@ -604,22 +1075,16 @@ impl ScrollGame {
     }
 
     fn draw_hull(&self, ox: f32, oy: f32) {
-        // Main hull band (draw enough to cover the screen plus shake).
         draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, HULL_BOTTOM - HULL_TOP, PORCELAIN);
 
-        // Panel seams every 24 world units.
         let start = (ox / 24.0).floor() as i32 * 24;
         let mut sx = start as f32;
         while sx - ox < SCREEN_W + 24.0 {
-            let x = sx - ox;
-            draw_rectangle(x, HULL_TOP + oy, 1.0, HULL_BOTTOM - HULL_TOP, PORCELAIN_SEAM);
+            draw_rectangle(sx - ox, HULL_TOP + oy, 1.0, HULL_BOTTOM - HULL_TOP, PORCELAIN_SEAM);
             sx += 24.0;
         }
-        // Long horizontal accent line.
         draw_rectangle(0.0, HULL_TOP + 3.0 + oy, SCREEN_W, 1.0, PORCELAIN_DARK);
         draw_rectangle(0.0, HULL_BOTTOM - 4.0 + oy, SCREEN_W, 1.0, PORCELAIN_DARK);
-
-        // Gold trim stripes at the hull edges.
         draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, 2.0, GOLD);
         draw_rectangle(0.0, HULL_BOTTOM - 2.0 + oy, SCREEN_W, 2.0, GOLD);
     }
@@ -628,9 +1093,11 @@ impl ScrollGame {
         let r = self.level.runway;
         let x = r.0 - ox;
         let y = r.1 + oy;
+        if x > SCREEN_W || x + r.2 < 0.0 {
+            return;
+        }
         draw_rectangle(x, y, r.2, r.3, RUNWAY);
         draw_rectangle_lines(x, y, r.2, r.3, 1.5, GOLD);
-        // Dashed centre line + chevrons.
         let mut cx = x + 6.0;
         while cx < x + r.2 - 6.0 {
             draw_rectangle(cx, y + r.3 * 0.5 - 1.0, 8.0, 2.0, Color::new(0.9, 0.9, 0.9, 0.8));
@@ -657,7 +1124,6 @@ impl ScrollGame {
         draw_rectangle(x, y, w.w, 3.0, Color::new(0.72, 0.73, 0.78, 1.0));
         draw_rectangle(x, y + w.h - 3.0, w.w, 3.0, WALL_EDGE);
         draw_rectangle_lines(x, y, w.w, w.h, 1.0, WALL_EDGE);
-        // Hazard stripes on the face.
         let mut sy = y + 6.0;
         while sy < y + w.h - 6.0 {
             draw_rectangle(x + 2.0, sy, w.w - 4.0, 2.0, Color::new(0.5, 0.5, 0.55, 0.7));
@@ -677,15 +1143,57 @@ impl ScrollGame {
         draw_circle(x, y, 3.0, Color::new(1.0, blink * 0.8, 0.1, 1.0));
     }
 
+    fn draw_enemy(&self, e: &Enemy, ox: f32, oy: f32) {
+        if !e.active {
+            return;
+        }
+        let x = e.x - ox;
+        let y = e.y + oy;
+        if x < -16.0 || x > SCREEN_W + 16.0 {
+            return;
+        }
+        match e.kind {
+            EnemyKind::Fighter => {
+                draw_triangle(
+                    Vec2::new(x - 7.0, y - 6.0),
+                    Vec2::new(x - 7.0, y + 6.0),
+                    Vec2::new(x + 8.0, y),
+                    Color::new(0.85, 0.2, 0.2, 1.0),
+                );
+                draw_circle(x, y, 1.5, Color::new(1.0, 0.8, 0.4, 1.0));
+            }
+            EnemyKind::Elite => {
+                draw_poly(x, y, 4, 8.0, self.time * 2.0, Color::new(0.9, 0.15, 0.7, 1.0));
+                draw_circle(x, y, 2.5, WHITE);
+            }
+            EnemyKind::Parked => {
+                draw_rectangle(x - 6.0, y - 4.0, 12.0, 8.0, Color::new(0.8, 0.3, 0.2, 1.0));
+                draw_circle(x, y, 2.0, Color::new(1.0, 0.85, 0.3, 1.0));
+                draw_rectangle_lines(x - 6.0, y - 4.0, 12.0, 8.0, 1.0, Color::new(0.4, 0.1, 0.1, 1.0));
+            }
+        }
+    }
+
+    fn draw_drone(&self, d: &Drone, ox: f32, oy: f32) {
+        let x = d.x - ox;
+        let y = d.y + oy;
+        if x < -12.0 || x > SCREEN_W + 12.0 {
+            return;
+        }
+        // Warning flash as it nears the end of its life.
+        let warn = d.life < 2.0 && (self.time * 8.0) as i32 % 2 == 0;
+        let c = if warn { Color::new(1.0, 0.3, 0.2, 1.0) } else { Color::new(0.9, 0.9, 0.95, 1.0) };
+        draw_poly(x, y, 6, 5.0, d.spin, c);
+        draw_circle(x, y, 2.0, Color::new(1.0, 0.6, 0.1, 1.0));
+    }
+
     fn draw_target(&self, t: &Target, ox: f32, oy: f32) {
         let x = t.x - ox;
         let y = t.y + oy;
         if x < -14.0 || x > SCREEN_W + 14.0 {
             return;
         }
-        let bob = (self.time * 2.0 + t.phase).sin() * 1.0;
-        let y = y + bob;
-        // Flash white briefly when hit.
+        let y = y + (self.time * 2.0 + t.phase).sin();
         let hit = t.health < t.max_health && t.health > 0;
 
         match t.kind {
@@ -734,7 +1242,6 @@ impl ScrollGame {
     }
 
     fn draw_manta(&self, ox: f32, oy: f32) {
-        // Invulnerability blink.
         if self.manta.invuln > 0.0 && (self.time * 12.0) as i32 % 2 == 0 {
             return;
         }
@@ -743,8 +1250,6 @@ impl ScrollGame {
         let f = self.manta.facing;
 
         if self.manta.edge_on {
-            // Wings rolled vertical: from above the Manta is a thin horizontal
-            // sliver, small enough to slip through a narrow slit.
             let ex = x - 9.0 * f;
             draw_rectangle(x - 8.0, y - 1.5, 17.0, 3.0, Color::new(0.9, 0.93, 1.0, 1.0));
             draw_triangle(
@@ -762,7 +1267,6 @@ impl ScrollGame {
             return;
         }
 
-        // Engine flame.
         let ex = x - 9.0 * f;
         let flick = 4.0 + (self.manta.engine * 3.0).sin() * 2.0;
         draw_triangle(
@@ -778,8 +1282,6 @@ impl ScrollGame {
             Color::new(1.0, 0.95, 0.6, 0.95),
         );
 
-        // Body: a diamond arrow, banked by vertical input and squashed during a
-        // backward roll to read as a barrel roll.
         let pts = [(11.0, 0.0), (-2.0, -7.0), (-8.0, 0.0), (-2.0, 7.0)];
         let squash = if self.manta.backward_roll > 0.0 {
             let p = (1.0 - self.manta.backward_roll / 0.42).clamp(0.0, 1.0);
@@ -803,13 +1305,11 @@ impl ScrollGame {
     }
 
     fn draw_hud(&self) {
-        // Score / hi-score.
         draw_text(&format!("{:06}", self.score), 6.0, 12.0, 14.0, WHITE);
         let hi = format!("HI {:06}", self.hi);
         let d = measure_text(&hi, None, 14, 1.0);
         draw_text(&hi, SCREEN_W - d.width - 6.0, 12.0, 14.0, YELLOW);
 
-        // Lives as little Mantas.
         for i in 0..self.manta.lives.min(6) {
             let bx = 8.0 + i as f32 * 11.0;
             let by = 22.0;
@@ -821,14 +1321,33 @@ impl ScrollGame {
             );
         }
 
-        // Remaining targets.
         let left = self.targets_left();
         draw_text(&format!("TARGETS {:02}", left), 6.0, 196.0, 12.0, Color::new(0.8, 0.85, 0.9, 1.0));
+        let enemies = self.enemies.iter().filter(|e| e.active).count();
+        draw_text(
+            &format!("HOSTILES {:02}", enemies),
+            SCREEN_W - 80.0,
+            196.0,
+            12.0,
+            Color::new(1.0, 0.6, 0.6, 1.0),
+        );
 
-        // Debug readout (toggle with F1): position, speed, altitude, lives, invuln.
+        let name = self.level.name;
+        let d = measure_text(name, None, 12, 1.0);
+        draw_text(name, (SCREEN_W - d.width) / 2.0, 12.0, 12.0, Color::new(0.7, 0.7, 0.8, 1.0));
+
         if self.debug {
             draw_text(
-                &format!("X{:4.0} V{:4.0} Y{:3.0} L{} I{:.1}", self.manta.x, self.manta.speed, self.manta.y, self.manta.lives, self.manta.invuln.max(0.0)),
+                &format!(
+                    "X{:4.0} V{:4.0} Y{:3.0} L{} I{:.1} E{} D{}",
+                    self.manta.x,
+                    self.manta.speed,
+                    self.manta.y,
+                    self.manta.lives,
+                    self.manta.invuln.max(0.0),
+                    enemies,
+                    self.drones.len()
+                ),
                 6.0,
                 186.0,
                 12.0,
@@ -836,12 +1355,6 @@ impl ScrollGame {
             );
         }
 
-        // Dreadnought name.
-        let name = self.level.name;
-        let d = measure_text(name, None, 12, 1.0);
-        draw_text(name, (SCREEN_W - d.width) / 2.0, 12.0, 12.0, Color::new(0.7, 0.7, 0.8, 1.0));
-
-        // Centre message.
         if let Some((m, _)) = &self.msg {
             let flash = m == "LAND NOW!" && (self.time * 4.0) as i32 % 2 == 0;
             if !flash {
