@@ -51,7 +51,7 @@ const FIRE_COOLDOWN: f32 = 0.11;
 const MANTA_HALF_W: f32 = 8.0;
 const MANTA_HALF_H: f32 = 5.0;
 const MANTA_EDGE_HALF_W: f32 = 8.0;
-const MANTA_EDGE_HALF_H: f32 = 2.0;
+const MANTA_EDGE_HALF_H: f32 = 1.5;
 
 const EXTRA_LIFE_INTERVAL: u32 = 10_000;
 
@@ -223,6 +223,8 @@ struct Level {
     runway: Rect2,
     /// Static fighters sitting on the hull.
     parked: Vec<(f32, f32)>,
+    /// Narrow gaps `(x, centre_y)` that need an edge-on roll; used for hints.
+    narrow: Vec<(f32, f32)>,
     // Theme colours.
     hull: Color,
     hull_dark: Color,
@@ -436,9 +438,9 @@ fn build_level(index: usize) -> Level {
         Wall { x: 380.0, y: 120.0, w: 16.0, h: 54.0 },
         // Central pillar: go over or under.
         Wall { x: 760.0, y: 68.0, w: 16.0, h: 64.0 },
-        // Narrow slit: too tight for the wingspan, needs an edge-on roll.
-        Wall { x: 1150.0, y: HULL_TOP, w: 16.0, h: 70.0 },
-        Wall { x: 1150.0, y: 104.0, w: 16.0, h: 70.0 },
+        // Narrow slit: only fits when rolled edge-on.
+        Wall { x: 1150.0, y: HULL_TOP, w: 16.0, h: 66.0 },
+        Wall { x: 1150.0, y: 102.0, w: 16.0, h: 72.0 },
         // Long corridor.
         Wall { x: 1550.0, y: HULL_TOP, w: 200.0, h: 30.0 },
         Wall { x: 1550.0, y: 144.0, w: 200.0, h: 30.0 },
@@ -496,6 +498,7 @@ fn build_level(index: usize) -> Level {
         ports,
         runway,
         parked,
+        narrow: vec![(1150.0, 97.0)],
         hull: theme::theme_for(index).hull,
         hull_dark: theme::theme_for(index).hull_dark,
         seam: mix(theme::theme_for(index).hull, theme::theme_for(index).hull_dark, 0.5),
@@ -775,6 +778,19 @@ impl ScrollGame {
                 self.manta.y = r.1 + r.3 * 0.5;
                 self.update_camera();
             }
+            if is_key_pressed(KeyCode::N) {
+                if let Some(&(nx, ny)) = self.level.narrow.first() {
+                    self.manta.x = nx - 130.0;
+                    self.manta.y = ny;
+                    self.manta.speed = 0.0;
+                    self.update_camera();
+                }
+            }
+            if is_key_pressed(KeyCode::K) {
+                self.enemies.clear();
+                self.drones.clear();
+                self.enemy_shots.clear();
+            }
             if is_key_pressed(KeyCode::V) {
                 self.mode = Mode::Victory;
                 return;
@@ -812,7 +828,9 @@ impl ScrollGame {
         if self.shake > 0.0 { self.shake = (self.shake - dt * 18.0).max(0.0); }
 
         // ---- 90 degree roll (edge-on) ----
-        self.manta.edge_on = fire && (up || down);
+        // Hold Shift to go edge-on, or Fire + Up/Down (the original combo).
+        let roll_key = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+        self.manta.edge_on = roll_key || (fire && (up || down));
 
         // ---- throttle ----
         let input_dir = (right as i32 - left as i32) as f32;
@@ -837,8 +855,12 @@ impl ScrollGame {
             self.manta.facing = if self.manta.speed >= 0.0 { 1.0 } else { -1.0 };
         }
 
-        // ---- vertical ----
-        let vy = (down as i32 - up as i32) as f32;
+        // ---- vertical (locked while edge-on so the roll stays on course) ----
+        let vy = if self.manta.edge_on {
+            0.0
+        } else {
+            (down as i32 - up as i32) as f32
+        };
         self.manta.y += vy * VSPEED * dt;
         self.manta.y = self.manta.y.clamp(HULL_TOP + 6.0, HULL_BOTTOM - 6.0);
         self.manta.bank += (vy * 14.0 - self.manta.bank) * (8.0 * dt).min(1.0);
@@ -1365,6 +1387,26 @@ impl ScrollGame {
         for w in &self.level.walls {
             self.draw_wall(w, ox, oy);
         }
+
+        // Mark narrow gaps that need an edge-on roll.
+        for &(nx, ny) in &self.level.narrow {
+            let x = nx - ox;
+            let y = ny + oy;
+            if x < -24.0 || x > SCREEN_W + 24.0 {
+                continue;
+            }
+            let blink = 0.5 + 0.5 * (self.time * 6.0).sin();
+            let c = Color::new(1.0, 0.85, 0.1, 0.55 + 0.45 * blink);
+            // Dashed centre line through the gap.
+            let mut dx = -12.0;
+            while dx < 12.0 {
+                draw_rectangle(x + dx, y - 1.0, 6.0, 2.0, c);
+                dx += 10.0;
+            }
+            // Arrows pointing in on both sides.
+            draw_triangle(Vec2::new(x - 20.0, y - 5.0), Vec2::new(x - 20.0, y + 5.0), Vec2::new(x - 11.0, y), c);
+            draw_triangle(Vec2::new(x + 20.0, y - 5.0), Vec2::new(x + 20.0, y + 5.0), Vec2::new(x + 11.0, y), c);
+        }
         for p in &self.level.ports {
             self.draw_port(p, ox, oy);
         }
@@ -1667,20 +1709,42 @@ impl ScrollGame {
         if self.debug {
             draw_text(
                 &format!(
-                    "X{:4.0} V{:4.0} Y{:3.0} L{} I{:.1} E{} D{}",
+                    "X{:4.0} V{:4.0} Y{:3.0} L{} I{:.1} E{} D{} R{}",
                     self.manta.x,
                     self.manta.speed,
                     self.manta.y,
                     self.manta.lives,
                     self.manta.invuln.max(0.0),
                     enemies,
-                    self.drones.len()
+                    self.drones.len(),
+                    self.manta.edge_on as u8
                 ),
                 6.0,
                 186.0,
                 12.0,
                 Color::new(0.3, 1.0, 0.4, 1.0),
             );
+        }
+
+        // Narrow-gap warning + roll hint.
+        if self.mode == Mode::Surface {
+            for &(nx, _) in &self.level.narrow {
+                if nx > self.manta.x - 26.0 && nx < self.manta.x + 200.0 {
+                    let txt = "NARROW GAP - HOLD SHIFT TO ROLL EDGE-ON";
+                    let d = measure_text(txt, None, 10, 1.0);
+                    let blink = (self.time * 5.0) as i32 % 2 == 0;
+                    let c = if blink { Color::new(1.0, 0.85, 0.15, 1.0) } else { Color::new(1.0, 1.0, 1.0, 1.0) };
+                    draw_text(txt, (SCREEN_W - d.width) / 2.0, 78.0, 10.0, c);
+                    break;
+                }
+            }
+        }
+
+        // Opening tip.
+        if !self.started {
+            let txt = "TIP: HOLD SHIFT TO ROLL EDGE-ON FOR NARROW GAPS";
+            let d = measure_text(txt, None, 10, 1.0);
+            draw_text(txt, (SCREEN_W - d.width) / 2.0, 126.0, 10.0, Color::new(0.7, 0.9, 1.0, 1.0));
         }
 
         // Landing progress.

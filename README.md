@@ -42,6 +42,8 @@ Enable with `F1`, then:
 |---|---|
 | `T` | Mark all surface targets destroyed (triggers "LAND NOW!") |
 | `L` | Teleport onto the landing runway |
+| `N` | Teleport just before the narrow slit |
+| `K` | Clear enemies and drones |
 | `I` | Jump to the interior mini-game |
 | `O` | Jump to the escape overflight |
 | `V` | Jump to the victory screen |
@@ -54,7 +56,8 @@ Enable with `F1`, then:
 | `←` / `→` | Throttle — the hull scrolls under you |
 | Hold `←`/`→` against travel | Backward roll (reverses + brief invulnerability) |
 | `Space` | Fire |
-| `Space` + `↑`/`↓` | 90° roll — go edge-on to fit through narrow slits |
+| Hold `Shift` | 90° roll — go edge-on to fit through narrow slits (altitude holds while rolled) |
+| `Space` + `↑`/`↓` | Alternative edge-on roll trigger |
 | `F1` | Toggle debug readout |
 
 ## Build & run
