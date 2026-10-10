@@ -65,6 +65,11 @@ const WALL_EDGE: Color = Color::new(0.36, 0.37, 0.42, 1.0);
 const GOLD: Color = Color::new(1.0, 0.84, 0.15, 1.0);
 const RUNWAY: Color = Color::new(0.30, 0.32, 0.38, 1.0);
 
+// Shots get a dark outline so they read against light hulls too.
+const SHOT_OUTLINE: Color = Color::new(0.03, 0.03, 0.08, 0.95);
+const PLAYER_SHOT: Color = Color::new(0.65, 1.0, 1.0, 1.0);
+const ENEMY_SHOT: Color = Color::new(1.0, 0.45, 0.1, 1.0);
+
 // ---------------------------------------------------------------------------
 // Geometry helpers
 // ---------------------------------------------------------------------------
@@ -1375,10 +1380,14 @@ impl ScrollGame {
             self.draw_drone(d, ox, oy);
         }
         for p in &self.projectiles {
-            draw_rectangle(p.x - ox - 1.0, p.y - oy - 1.0, 4.0, 2.0, YELLOW);
+            let (x, y) = (p.x - ox, p.y - oy);
+            draw_rectangle(x - 4.0, y - 2.0, 8.0, 4.0, SHOT_OUTLINE);
+            draw_rectangle(x - 3.0, y - 1.0, 6.0, 2.0, PLAYER_SHOT);
         }
         for p in &self.enemy_shots {
-            draw_circle(p.x - ox, p.y - oy, 1.6, Color::new(1.0, 0.35, 0.3, 1.0));
+            let (x, y) = (p.x - ox, p.y - oy);
+            draw_circle(x, y, 3.4, SHOT_OUTLINE);
+            draw_circle(x, y, 2.0, ENEMY_SHOT);
         }
         for b in &self.bursts {
             let t = 1.0 - b.life / b.max;
