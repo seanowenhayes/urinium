@@ -43,6 +43,8 @@ pub struct SidVoice {
     env_state: EnvelopeState,
     env_level: f32,
     noise_lfsr: u32,
+    slide_target: f32,
+    slide_rate: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,8 @@ impl SidVoice {
             env_state: EnvelopeState::Idle,
             env_level: 0.0,
             noise_lfsr: 0x7ffff8,
+            slide_target: 440.0,
+            slide_rate: 0.0,
         }
     }
 
@@ -83,11 +87,21 @@ impl SidVoice {
         self.env_state = EnvelopeState::Attack;
         self.env_level = 0.0;
         self.phase = 0.0;
+        self.slide_target = freq;
+        self.slide_rate = 0.0;
     }
 
     pub fn note_off(&mut self) {
         self.gate = false;
         self.env_state = EnvelopeState::Release;
+    }
+
+    /// Portamento: glide the pitch to `target` over `seconds`.
+    pub fn glide_to(&mut self, target: f32, seconds: f32) {
+        if seconds > 0.0 {
+            self.slide_target = target;
+            self.slide_rate = (target - self.frequency) / seconds;
+        }
     }
 
     pub fn set_envelope(&mut self, attack: f32, decay: f32, sustain: f32, release: f32) {
@@ -107,6 +121,17 @@ impl SidVoice {
 
     /// Generate one sample
     pub fn tick(&mut self, dt: f32, filter_output: f32) -> f32 {
+        // Portamento glide.
+        if self.slide_rate != 0.0 {
+            self.frequency += self.slide_rate * dt;
+            if (self.slide_rate > 0.0 && self.frequency >= self.slide_target)
+                || (self.slide_rate < 0.0 && self.frequency <= self.slide_target)
+            {
+                self.frequency = self.slide_target;
+                self.slide_rate = 0.0;
+            }
+        }
+
         // Update phase
         self.prev_phase = self.phase;
         self.phase += self.frequency * dt;
@@ -482,6 +507,10 @@ impl MusicTrack {
                             _ => (0.005, 0.18, 0.28, 0.14), // lead guitar
                         };
                         voice.set_envelope(env.0, env.1, env.2, env.3);
+                        if let Some(target) = note.slide_to {
+                            let beat_seconds = row_duration * self.rows_per_beat;
+                            voice.glide_to(target, note.duration * beat_seconds);
+                        }
                         self.gate_rows[note.voice] = (note.duration * self.rows_per_beat).max(1.0);
                         self.gate_active[note.voice] = true;
                         events.push((note.voice, freq, true));
@@ -782,11 +811,6 @@ pub mod notes {
 
 // --- chiptune rock helpers -------------------------------------------------
 
-/// Lead "guitar" voice (0): sawtooth, plucky.
-fn lead(freq: f32, beats: f32) -> Note {
-    Note { frequency: freq, duration: beats, voice: 0, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
-}
-
 /// Bass voice (1).
 fn bass(freq: f32, beats: f32) -> Note {
     Note { frequency: freq, duration: beats, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
@@ -797,18 +821,30 @@ fn rhythm(freq: f32, beats: f32) -> Note {
     Note { frequency: freq, duration: beats, voice: 2, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
 }
 
-/// One bar of a three-piece rock groove: lead riff (voice 0), driving eighth-note
-/// bass (voice 1) and a palm-muted power-chord chug (voice 2). No drums — the
-/// guitars carry the rhythm. A lead entry of `0.0` is a rest. Bars do not loop
-/// individually so a song is a sequence of them.
-fn rock_bar(lead_line: &[(usize, f32)], lead_beats: f32, bass_root: f32) -> Pattern {
+/// One bar of a heavy three-piece groove: a lead line (voice 0, with optional
+/// string bends), eighth-note bass (voice 1) and palm-muted power-chord chugs
+/// (voice 2) on the given 16th-note steps. No drums — the guitars carry the
+/// rhythm. Lead entries are `(step, frequency, bend_target)`.
+fn heavy_bar(
+    lead_line: &[(usize, f32, Option<f32>)],
+    lead_beats: f32,
+    bass_root: f32,
+    chugs: &[usize],
+) -> Pattern {
     let mut p = Pattern::new(16);
     p.step_len = 0.25;
     p.loop_pattern = false;
-    // Lead guitar.
-    for &(step, freq) in lead_line {
+    // Lead guitar, with optional bends.
+    for &(step, freq, bend) in lead_line {
         if freq > 0.0 {
-            p.set_note(step, lead(freq, lead_beats));
+            p.set_note(step, Note {
+                frequency: freq,
+                duration: lead_beats,
+                voice: 0,
+                waveform: Waveform::Sawtooth,
+                pulse_width: None,
+                slide_to: bend,
+            });
         }
     }
     // Bass: eighth notes, octave up on beat 3.
@@ -816,31 +852,44 @@ fn rock_bar(lead_line: &[(usize, f32)], lead_beats: f32, bass_root: f32) -> Patt
         let f = if i == 8 { bass_root * 2.0 } else { bass_root };
         p.set_note(i, bass(f, 0.4));
     }
-    // Rhythm guitar: chug on every eighth, accented on the beat.
-    for i in (0..16).step_by(2) {
-        let beats = if i % 4 == 0 { 0.22 } else { 0.18 };
-        p.set_note(i, rhythm(bass_root * 2.0, beats));
+    // Rhythm guitar: tight palm-muted chugs.
+    for &s in chugs {
+        if s < 16 {
+            p.set_note(s, rhythm(bass_root * 2.0, 0.18));
+        }
     }
     p
 }
 
-/// Create title music (mid-tempo rock anthem)
+/// Create title music (slow heavy anthem)
 pub fn create_title_music() -> MusicTrack {
-    // Original anthemic theme in E minor, held lead notes over a rock beat.
-    let mut track = MusicTrack::new(126.0);
+    // Original heavy anthem in E minor, 92 BPM.
+    let mut track = MusicTrack::new(92.0);
     track.rows_per_beat = 4.0;
 
-    let em = rock_bar(&[(0, notes::E4), (4, notes::B4), (6, notes::A4), (8, notes::G4), (12, notes::E4)], 1.4, notes::E2);
-    let c = rock_bar(&[(0, notes::C5), (4, notes::B4), (8, notes::G4), (12, notes::E4)], 1.4, notes::C2);
-    let g = rock_bar(&[(0, notes::G4), (4, notes::D5), (8, notes::B4), (12, notes::G4)], 1.4, notes::G2);
-    let d = rock_bar(&[(0, notes::D5), (4, notes::A4), (8, notes::FS4), (12, notes::D5)], 1.4, notes::D2);
+    let em = heavy_bar(
+        &[(0, notes::E4, None), (4, notes::G4, None), (8, notes::B4, Some(notes::A4)), (12, notes::E4, None)],
+        1.6, notes::E2, &[0, 4, 8, 12],
+    );
+    let c = heavy_bar(
+        &[(0, notes::C5, None), (4, notes::B4, None), (8, notes::G4, None), (12, notes::E4, None)],
+        1.6, notes::C2, &[0, 4, 8, 12],
+    );
+    let g = heavy_bar(
+        &[(0, notes::G4, None), (4, notes::D5, None), (8, notes::B4, None), (12, notes::G4, None)],
+        1.6, notes::G2, &[0, 4, 8, 12],
+    );
+    let d = heavy_bar(
+        &[(0, notes::D5, None), (4, notes::A4, None), (8, notes::FS4, Some(notes::A4)), (12, notes::D5, None)],
+        1.6, notes::D2, &[0, 4, 8, 12],
+    );
 
     track.add_pattern(em); // 0
     track.add_pattern(c);  // 1
     track.add_pattern(g);  // 2
     track.add_pattern(d);  // 3
     track.pattern_order = vec![0, 1, 2, 3, 0, 1, 3, 3];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 8.0)); // power chord: root + fifth
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
     track
 }
 
@@ -874,23 +923,45 @@ pub fn create_approach_music() -> MusicTrack {
     track
 }
 
-/// Create surface assault music (fast, driving rock)
+/// Create surface assault music (heavy, palm-muted rock)
 pub fn create_surface_music() -> MusicTrack {
-    // Original driving riff in E minor over i - VI - III - VII.
-    let mut track = MusicTrack::new(152.0);
+    // Original heavy riff in E minor over i - VI - III - VII, 104 BPM.
+    let mut track = MusicTrack::new(104.0);
     track.rows_per_beat = 4.0;
 
-    let em = rock_bar(&[(0, notes::E4), (2, notes::E4), (4, notes::G4), (6, notes::E4), (8, notes::A4), (10, notes::G4), (12, notes::E4), (14, notes::D4)], 0.4, notes::E2);
-    let c = rock_bar(&[(0, notes::C4), (2, notes::C4), (4, notes::E4), (6, notes::C4), (8, notes::G4), (10, notes::E4), (12, notes::D4), (14, notes::C4)], 0.4, notes::C2);
-    let g = rock_bar(&[(0, notes::G4), (2, notes::G4), (4, notes::B4), (6, notes::G4), (8, notes::D5), (10, notes::B4), (12, notes::G4), (14, notes::A4)], 0.4, notes::G2);
-    let d = rock_bar(&[(0, notes::D5), (2, notes::D5), (4, notes::A4), (6, notes::D5), (8, notes::FS4), (10, notes::A4), (12, notes::D5), (14, notes::E5)], 0.4, notes::D2);
+    // Em: low pedal chug under a lead hook.
+    let em = heavy_bar(
+        &[(0, notes::E4, None), (8, notes::G4, Some(notes::A4)), (12, notes::E4, None)],
+        1.2, notes::E2, &[0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14],
+    );
+    // Em variation.
+    let em2 = heavy_bar(
+        &[(0, notes::B4, None), (6, notes::A4, None), (8, notes::G4, None), (14, notes::E4, None)],
+        1.2, notes::E2, &[0, 2, 3, 6, 8, 10, 11, 14],
+    );
+    // C.
+    let c = heavy_bar(
+        &[(0, notes::C5, Some(notes::D5)), (8, notes::B4, None), (12, notes::G4, None)],
+        1.2, notes::C2, &[0, 1, 2, 4, 6, 8, 10, 12, 14],
+    );
+    // D.
+    let d = heavy_bar(
+        &[(0, notes::D5, None), (6, notes::A4, None), (8, notes::FS4, None), (12, notes::D5, None)],
+        1.2, notes::D2, &[0, 2, 3, 6, 8, 9, 11, 14],
+    );
+    // Breakdown: half-time, one big bend.
+    let brk = heavy_bar(&[(0, notes::E4, Some(notes::E5))], 3.0, notes::E2, &[0, 8]);
+    // Build back in.
+    let build = heavy_bar(&[(12, notes::B4, None)], 1.0, notes::E2, &[0, 4, 8, 10, 12, 13, 14, 15]);
 
-    track.add_pattern(em); // 0
-    track.add_pattern(c);  // 1
-    track.add_pattern(g);  // 2
-    track.add_pattern(d);  // 3
-    track.pattern_order = vec![0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 3, 3];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 8.0)); // power chord: root + fifth
+    track.add_pattern(em);    // 0
+    track.add_pattern(em2);   // 1
+    track.add_pattern(c);     // 2
+    track.add_pattern(d);     // 3
+    track.add_pattern(brk);   // 4
+    track.add_pattern(build); // 5
+    track.pattern_order = vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 3, 3];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
     track
 }
 
