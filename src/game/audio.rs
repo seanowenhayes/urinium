@@ -2,7 +2,6 @@
 //! Based on MOS 6581/8580 SID chip emulation
 
 use macroquad::prelude::*;
-use macroquad::rand::gen_range;
 use crate::game::rng::{Rng, RngState};
 use std::sync::{Arc, Mutex};
 
@@ -1026,61 +1025,37 @@ pub fn create_surface_music() -> MusicTrack {
     track
 }
 
-/// Create reactor music (dark, descending)
+/// Create reactor music (dark, slow, menacing)
 pub fn create_reactor_music() -> MusicTrack {
-    let mut track = MusicTrack::new(90.0);
+    let mut track = MusicTrack::new(80.0);
+    track.rows_per_beat = 4.0;
 
-    let mut pat0 = Pattern::new(32);
-    pat0.step_len = 0.25;
-    // Voice 0: Descending melody with filter sweep
-    for i in 0..32 {
-        let octave = (i / 8) as f32;
-        let note_idx = i % 8;
-        let base = match note_idx {
-            0 => notes::C4, 1 => notes::AS3, 2 => notes::G3, 3 => notes::F3,
-            4 => notes::DS3, 5 => notes::C3, 6 => notes::AS2, _ => notes::G2,
-        };
-        let freq = base / 2.0_f32.powf(octave);
-        if i % 2 == 0 {
-            pat0.set_note(i, Note { frequency: freq, duration: 0.5, voice: 0, waveform: Waveform::Triangle, pulse_width: None, slide_to: None });
-        }
-    }
-    // Voice 1: Low drone with pulse width modulation
-    pat0.set_note(0, Note { frequency: notes::C1, duration: 8.0, voice: 1, waveform: Waveform::Pulse, pulse_width: Some(0.1), slide_to: None });
-    // Voice 2: Bubbling noise
-    for i in 0..32 {
-        if gen_range(0.0, 1.0) < 0.3 {
-            pat0.set_note(i, Note { frequency: gen_range(50.0, 300.0), duration: 0.2, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
-        }
-    }
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0, 0];
+    let em = heavy_bar(&[(0, notes::E4, None), (6, notes::FS4, Some(notes::G4)), (12, notes::E4, None)], 2.0, notes::E2, &[0, 3, 8, 11]);
+    let c = heavy_bar(&[(0, notes::C4, None), (6, notes::D4, None), (12, notes::C4, None)], 2.0, notes::C2, &[0, 3, 8, 11]);
+    let d = heavy_bar(&[(0, notes::D4, None), (6, notes::E4, Some(notes::FS4)), (12, notes::D4, None)], 2.0, notes::D2, &[0, 3, 8, 11]);
+
+    track.add_pattern(em); // 0
+    track.add_pattern(c);  // 1
+    track.add_pattern(d);  // 2
+    track.pattern_order = vec![0, 0, 1, 2, 0, 0, 1, 2];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
     track
 }
 
-/// Create escape music (frantic, rising)
+/// Create escape music (frantic, driving)
 pub fn create_escape_music() -> MusicTrack {
-    let mut track = MusicTrack::new(180.0);
+    let mut track = MusicTrack::new(168.0);
+    track.rows_per_beat = 4.0;
 
-    let mut pat0 = Pattern::new(16);
-    pat0.step_len = 0.25;
-    // Voice 0: Rising panic arpeggio
-    for i in 0..16 {
-        let octave = (i / 4) as f32;
-        let base = match i % 4 { 0 => notes::C5, 1 => notes::E5, 2 => notes::G5, _ => notes::C6 };
-        pat0.set_note(i, Note { frequency: base * 2.0_f32.powf(octave), duration: 0.25, voice: 0, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    }
-    // Voice 1: Fast bass ostinato
-    for i in 0..16 {
-        pat0.set_note(i, Note { frequency: notes::C2, duration: 0.25, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
-    }
-    // Voice 2: Frantic drums
-    for i in 0..16 {
-        pat0.set_note(i, Note { frequency: 80.0, duration: 0.1, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
-    }
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0, 0, 0];
-    track.set_arpeggio(0, Arpeggio::new(vec![0, 4, 7, 12, 16], 16.0));
+    let em = heavy_bar(&[(0, notes::E5, None), (2, notes::G5, None), (4, notes::E5, None), (6, notes::B4, None), (8, notes::G5, None), (10, notes::E5, None), (12, notes::B4, None), (14, notes::E5, None)], 0.3, notes::E2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let c = heavy_bar(&[(0, notes::C5, None), (2, notes::E5, None), (4, notes::G5, None), (6, notes::C5, None), (8, notes::G4, None), (10, notes::E4, None), (12, notes::G4, None), (14, notes::C5, None)], 0.3, notes::C2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let d = heavy_bar(&[(0, notes::D5, None), (2, notes::FS5, None), (4, notes::A5, None), (6, notes::D5, None), (8, notes::A4, None), (10, notes::FS4, None), (12, notes::A4, None), (14, notes::D5, None)], 0.3, notes::D2, &[0, 2, 4, 6, 8, 10, 12, 14]);
+
+    track.add_pattern(em); // 0
+    track.add_pattern(c);  // 1
+    track.add_pattern(d);  // 2
+    track.pattern_order = vec![0, 1, 2, 0, 1, 2, 2, 2];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
     track
 }
 
@@ -1114,47 +1089,43 @@ pub fn create_bonus_music() -> MusicTrack {
     track
 }
 
-/// Create game over music (sad)
+/// Create game over music (slow, heavy, sad)
 pub fn create_gameover_music() -> MusicTrack {
-    let mut track = MusicTrack::new(70.0);
+    let mut track = MusicTrack::new(72.0);
+    track.rows_per_beat = 4.0;
 
-    let mut pat0 = Pattern::new(16);
-    pat0.step_len = 0.5;
-    // Voice 0: Slow descending minor
-    let melody = [notes::C4, notes::AS3, notes::G3, notes::F3, notes::DS3, notes::C3, 0.0, 0.0];
-    for (i, &freq) in melody.iter().enumerate() {
-        if freq > 0.0 {
-            pat0.set_note(i * 2, Note { frequency: freq, duration: 1.0, voice: 0, waveform: Waveform::Triangle, pulse_width: None, slide_to: None });
-        }
-    }
-    // Voice 1: Low drone
-    pat0.set_note(0, Note { frequency: notes::C1, duration: 8.0, voice: 1, waveform: Waveform::Triangle, pulse_width: None, slide_to: None });
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0];
+    // A slow descending minor cadence: Em - C - B - Em.
+    let e1 = solo_bar(&[(0, notes::E4, None, 2.0), (6, notes::G4, Some(notes::FS4), 2.0)], notes::E2, &[0, 8]);
+    let c1 = solo_bar(&[(0, notes::E4, None, 2.0), (6, notes::D4, None, 2.0)], notes::C2, &[0, 8]);
+    let b1 = solo_bar(&[(0, notes::D4, None, 2.0), (6, notes::B3, None, 2.0)], notes::B2, &[0, 8]);
+    let e2 = solo_bar(&[(0, notes::A3, None, 2.0), (6, notes::E3, None, 3.0)], notes::E2, &[0, 8]);
+
+    track.add_pattern(e1); // 0
+    track.add_pattern(c1); // 1
+    track.add_pattern(b1); // 2
+    track.add_pattern(e2); // 3
+    track.pattern_order = vec![0, 1, 2, 3];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
     track
 }
 
 /// Create victory music (triumphant)
 pub fn create_victory_music() -> MusicTrack {
-    let mut track = MusicTrack::new(150.0);
+    let mut track = MusicTrack::new(140.0);
+    track.rows_per_beat = 4.0;
 
-    let mut pat0 = Pattern::new(16);
-    pat0.step_len = 0.25;
-    // Fanfare
-    let fanfare = [notes::C4, notes::E4, notes::G4, notes::C5, notes::E5, notes::G5, notes::C6, 0.0,
-                   notes::G4, notes::C5, notes::E5, notes::G5, notes::C6, notes::C6, notes::G5, notes::C6];
-    for (i, &freq) in fanfare.iter().enumerate() {
-        if freq > 0.0 {
-            pat0.set_note(i, Note { frequency: freq, duration: 0.25, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-            pat0.set_note(i, Note { frequency: freq / 2.0, duration: 0.25, voice: 1, waveform: Waveform::Pulse, pulse_width: Some(0.5), slide_to: None });
-        }
-    }
-    // Drums
-    for i in 0..16 {
-        if i % 4 == 0 { pat0.set_note(i, Note { frequency: 60.0, duration: 0.2, voice: 2, waveform: Waveform::Triangle, pulse_width: None, slide_to: None }); }
-    }
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0, 0];
+    // E - A - B - E power-chord fanfare with a rising lead.
+    let e1 = heavy_bar(&[(0, notes::E4, None), (4, notes::GS4, None), (8, notes::B4, None), (12, notes::E5, None)], 0.8, notes::E2, &[0, 4, 8, 12]);
+    let a1 = heavy_bar(&[(0, notes::A4, None), (4, notes::CS5, None), (8, notes::E5, None), (12, notes::A5, None)], 0.8, notes::A2, &[0, 4, 8, 12]);
+    let b1 = heavy_bar(&[(0, notes::B4, None), (4, notes::DS5, None), (8, notes::FS5, None), (12, notes::B5, None)], 0.8, notes::B2, &[0, 4, 8, 12]);
+    let e2 = solo_bar(&[(0, notes::E5, None, 1.0), (4, notes::GS5, None, 1.0), (8, notes::B5, Some(notes::E5), 2.0)], notes::E2, &[0, 4, 8, 12]);
+
+    track.add_pattern(e1); // 0
+    track.add_pattern(a1); // 1
+    track.add_pattern(b1); // 2
+    track.add_pattern(e2); // 3
+    track.pattern_order = vec![0, 1, 2, 3, 3];
+    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
     track
 }
 
