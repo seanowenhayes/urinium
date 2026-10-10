@@ -11,6 +11,7 @@ pub mod audio;
 pub mod audio_output;
 pub mod rendering;
 pub mod rng;
+pub mod scroll;
 
 use macroquad::prelude::*;
 use crate::game::config::*;

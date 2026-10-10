@@ -4,7 +4,7 @@
 //! which produces a `main` export the standard `mq_js_bundle.js` can load).
 
 use macroquad::prelude::*;
-use urinium::game::Game;
+use urinium::game::scroll::ScrollGame;
 
 fn window_conf() -> Conf {
     Conf {
@@ -27,6 +27,6 @@ async fn main() {
         tracing::info!("Starting Urinium...");
     }
 
-    let mut game = Game::new().await;
+    let mut game = ScrollGame::new().await;
     game.run().await;
 }
