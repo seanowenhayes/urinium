@@ -1,8 +1,8 @@
 //! Audio system - SID-style synthesis (3 voices: pulse, sawtooth, noise) + SFX
 //! Based on MOS 6581/8580 SID chip emulation
 
-use macroquad::prelude::*;
 use crate::game::rng::{Rng, RngState};
+use macroquad::prelude::*;
 use std::sync::{Arc, Mutex};
 
 // ========================================================================
@@ -25,16 +25,16 @@ pub enum Waveform {
 pub struct SidVoice {
     pub frequency: f32,
     pub waveform: Waveform,
-    pub pulse_width: f32,     // 0.0 - 1.0
-    pub attack: f32,          // seconds
-    pub decay: f32,           // seconds
-    pub sustain: f32,         // 0.0 - 1.0
-    pub release: f32,         // seconds
-    pub volume: f32,          // 0.0 - 1.0
-    pub gate: bool,           // key on/off
-    pub filter: bool,         // route through filter
-    pub ring_mod: bool,       // ring modulation with previous voice
-    pub sync: bool,           // sync with previous voice
+    pub pulse_width: f32, // 0.0 - 1.0
+    pub attack: f32,      // seconds
+    pub decay: f32,       // seconds
+    pub sustain: f32,     // 0.0 - 1.0
+    pub release: f32,     // seconds
+    pub volume: f32,      // 0.0 - 1.0
+    pub gate: bool,       // key on/off
+    pub filter: bool,     // route through filter
+    pub ring_mod: bool,   // ring modulation with previous voice
+    pub sync: bool,       // sync with previous voice
 
     // Internal state
     phase: f32,
@@ -53,6 +53,12 @@ enum EnvelopeState {
     Decay,
     Sustain,
     Release,
+}
+
+impl Default for SidVoice {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SidVoice {
@@ -145,16 +151,29 @@ impl SidVoice {
         let raw = match self.waveform {
             Waveform::Triangle => {
                 let t = self.phase * 2.0;
-                if t < 1.0 { t } else { 2.0 - t }
+                if t < 1.0 {
+                    t
+                } else {
+                    2.0 - t
+                }
             }
             Waveform::Sawtooth => self.phase,
             Waveform::Pulse => {
-                if self.phase < self.pulse_width { 1.0 } else { -1.0 }
+                if self.phase < self.pulse_width {
+                    1.0
+                } else {
+                    -1.0
+                }
             }
             Waveform::Noise => {
                 // 23-bit LFSR
                 self.noise_lfsr = (self.noise_lfsr >> 1)
-                    | (((self.noise_lfsr ^ (self.noise_lfsr >> 1) ^ (self.noise_lfsr >> 2) ^ (self.noise_lfsr >> 17)) & 1) << 22);
+                    | (((self.noise_lfsr
+                        ^ (self.noise_lfsr >> 1)
+                        ^ (self.noise_lfsr >> 2)
+                        ^ (self.noise_lfsr >> 17))
+                        & 1)
+                        << 22);
                 (self.noise_lfsr as f32 / 0x7fffff as f32) * 2.0 - 1.0
             }
         };
@@ -211,8 +230,8 @@ impl SidVoice {
 /// SID Filter (state-variable multimode)
 #[derive(Debug, Clone)]
 pub struct SidFilter {
-    pub cutoff: f32,      // 0.0 - 1.0 (maps to ~30Hz-12kHz)
-    pub resonance: f32,   // 0.0 - 1.0
+    pub cutoff: f32,    // 0.0 - 1.0 (maps to ~30Hz-12kHz)
+    pub resonance: f32, // 0.0 - 1.0
     pub mode_lp: bool,
     pub mode_bp: bool,
     pub mode_hp: bool,
@@ -221,6 +240,12 @@ pub struct SidFilter {
     // State variable filter state
     low: f32,
     band: f32,
+}
+
+impl Default for SidFilter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SidFilter {
@@ -266,10 +291,18 @@ impl SidFilter {
         self.band += f * high;
 
         let mut output = 0.0;
-        if self.mode_lp { output += self.low; }
-        if self.mode_bp { output += self.band; }
-        if self.mode_hp { output += high; }
-        if !(self.mode_lp || self.mode_bp || self.mode_hp) { output = input; }
+        if self.mode_lp {
+            output += self.low;
+        }
+        if self.mode_bp {
+            output += self.band;
+        }
+        if self.mode_hp {
+            output += high;
+        }
+        if !(self.mode_lp || self.mode_bp || self.mode_hp) {
+            output = input;
+        }
 
         output
     }
@@ -281,6 +314,12 @@ pub struct SidChip {
     pub voices: [SidVoice; 3],
     pub filter: SidFilter,
     pub master_volume: f32,
+}
+
+impl Default for SidChip {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SidChip {
@@ -335,8 +374,8 @@ impl SidChip {
 #[derive(Debug, Clone, Copy)]
 pub struct Note {
     pub frequency: f32,
-    pub duration: f32,    // beats
-    pub voice: usize,     // 0-2
+    pub duration: f32, // beats
+    pub voice: usize,  // 0-2
     pub waveform: Waveform,
     pub pulse_width: Option<f32>,
     pub slide_to: Option<f32>, // Portamento target
@@ -377,7 +416,12 @@ pub struct Arpeggio {
 
 impl Arpeggio {
     pub fn new(intervals: Vec<i32>, speed: f32) -> Self {
-        Self { intervals, speed, current: 0, timer: 0.0 }
+        Self {
+            intervals,
+            speed,
+            current: 0,
+            timer: 0.0,
+        }
     }
 
     pub fn tick(&mut self, dt: f32, bpm: f32) -> i32 {
@@ -466,7 +510,12 @@ impl MusicTrack {
             self.current_row += 1;
 
             // Check pattern end
-            if let Some(pattern) = self.patterns.get(self.pattern_order.get(self.current_pattern).copied().unwrap_or(0)) {
+            if let Some(pattern) = self.patterns.get(
+                self.pattern_order
+                    .get(self.current_pattern)
+                    .copied()
+                    .unwrap_or(0),
+            ) {
                 if self.current_row >= pattern.steps.len() {
                     if pattern.loop_pattern {
                         self.current_row = 0;
@@ -577,6 +626,12 @@ struct SfxEvent {
     slide_to: Option<f32>,
 }
 
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AudioEngine {
     pub fn new() -> Self {
         Self {
@@ -609,18 +664,92 @@ impl AudioEngine {
         // (voice, frequency, waveform, duration, envelope, slide target)
         let (voice, freq, wf, dur, env, slide) = match sfx_type {
             // Descending zap: the classic "pew".
-            SfxType::Fire => (0, 1700.0, Waveform::Pulse, 0.09, (0.001, 0.02, 0.0, 0.03), Some(210.0)),
-            SfxType::ExplosionSmall => (1, 320.0, Waveform::Noise, 0.3, (0.001, 0.1, 0.0, 0.2), None),
-            SfxType::ExplosionMedium => (0, 200.0, Waveform::Noise, 0.5, (0.001, 0.15, 0.05, 0.3), None),
-            SfxType::ExplosionLarge => (0, 120.0, Waveform::Noise, 0.8, (0.001, 0.2, 0.1, 0.5), None),
-            SfxType::PickupFuel => (2, 520.0, Waveform::Sawtooth, 0.2, (0.005, 0.1, 0.3, 0.1), Some(1040.0)),
-            SfxType::PickupBonus => (2, 660.0, Waveform::Triangle, 0.35, (0.005, 0.1, 0.5, 0.2), Some(1760.0)),
-            SfxType::BarrelRoll => (1, 300.0, Waveform::Sawtooth, 0.18, (0.001, 0.05, 0.0, 0.1), Some(900.0)),
-            SfxType::Hit => (0, 400.0, Waveform::Noise, 0.15, (0.001, 0.05, 0.0, 0.1), None),
-            SfxType::TurretFire => (1, 900.0, Waveform::Pulse, 0.08, (0.001, 0.03, 0.0, 0.02), Some(260.0)),
-            SfxType::MineWarning => (2, 300.0, Waveform::Sawtooth, 0.5, (0.05, 0.2, 0.5, 0.3), None),
-            SfxType::DockMastertron => (0, 660.0, Waveform::Triangle, 0.5, (0.02, 0.2, 0.8, 0.4), Some(1320.0)),
-            SfxType::PhaseTransition => (1, 220.0, Waveform::Sawtooth, 0.4, (0.01, 0.15, 0.3, 0.3), Some(880.0)),
+            SfxType::Fire => (
+                0,
+                1700.0,
+                Waveform::Pulse,
+                0.09,
+                (0.001, 0.02, 0.0, 0.03),
+                Some(210.0),
+            ),
+            SfxType::ExplosionSmall => {
+                (1, 320.0, Waveform::Noise, 0.3, (0.001, 0.1, 0.0, 0.2), None)
+            }
+            SfxType::ExplosionMedium => (
+                0,
+                200.0,
+                Waveform::Noise,
+                0.5,
+                (0.001, 0.15, 0.05, 0.3),
+                None,
+            ),
+            SfxType::ExplosionLarge => {
+                (0, 120.0, Waveform::Noise, 0.8, (0.001, 0.2, 0.1, 0.5), None)
+            }
+            SfxType::PickupFuel => (
+                2,
+                520.0,
+                Waveform::Sawtooth,
+                0.2,
+                (0.005, 0.1, 0.3, 0.1),
+                Some(1040.0),
+            ),
+            SfxType::PickupBonus => (
+                2,
+                660.0,
+                Waveform::Triangle,
+                0.35,
+                (0.005, 0.1, 0.5, 0.2),
+                Some(1760.0),
+            ),
+            SfxType::BarrelRoll => (
+                1,
+                300.0,
+                Waveform::Sawtooth,
+                0.18,
+                (0.001, 0.05, 0.0, 0.1),
+                Some(900.0),
+            ),
+            SfxType::Hit => (
+                0,
+                400.0,
+                Waveform::Noise,
+                0.15,
+                (0.001, 0.05, 0.0, 0.1),
+                None,
+            ),
+            SfxType::TurretFire => (
+                1,
+                900.0,
+                Waveform::Pulse,
+                0.08,
+                (0.001, 0.03, 0.0, 0.02),
+                Some(260.0),
+            ),
+            SfxType::MineWarning => (
+                2,
+                300.0,
+                Waveform::Sawtooth,
+                0.5,
+                (0.05, 0.2, 0.5, 0.3),
+                None,
+            ),
+            SfxType::DockMastertron => (
+                0,
+                660.0,
+                Waveform::Triangle,
+                0.5,
+                (0.02, 0.2, 0.8, 0.4),
+                Some(1320.0),
+            ),
+            SfxType::PhaseTransition => (
+                1,
+                220.0,
+                Waveform::Sawtooth,
+                0.4,
+                (0.01, 0.15, 0.3, 0.3),
+                Some(880.0),
+            ),
         };
 
         self.sfx_queue.push(SfxEvent {
@@ -686,7 +815,12 @@ impl AudioEngine {
                 let voice = &mut self.sfx_sid.voices[event.voice];
                 voice.note_on(event.frequency);
                 voice.set_waveform(event.waveform);
-                voice.set_envelope(event.envelope.0, event.envelope.1, event.envelope.2, event.envelope.3);
+                voice.set_envelope(
+                    event.envelope.0,
+                    event.envelope.1,
+                    event.envelope.2,
+                    event.envelope.3,
+                );
             }
 
             // Pitch slide toward the target over the note's lifetime.
@@ -812,12 +946,26 @@ pub mod notes {
 
 /// Bass voice (1).
 fn bass(freq: f32, beats: f32) -> Note {
-    Note { frequency: freq, duration: beats, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
+    Note {
+        frequency: freq,
+        duration: beats,
+        voice: 1,
+        waveform: Waveform::Sawtooth,
+        pulse_width: None,
+        slide_to: None,
+    }
 }
 
 /// Rhythm "guitar" voice (2): palm-muted power-chord chug.
 fn rhythm(freq: f32, beats: f32) -> Note {
-    Note { frequency: freq, duration: beats, voice: 2, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None }
+    Note {
+        frequency: freq,
+        duration: beats,
+        voice: 2,
+        waveform: Waveform::Sawtooth,
+        pulse_width: None,
+        slide_to: None,
+    }
 }
 
 /// One bar of a heavy three-piece groove: a lead line (voice 0, with optional
@@ -836,14 +984,17 @@ fn heavy_bar(
     // Lead guitar, with optional bends.
     for &(step, freq, bend) in lead_line {
         if freq > 0.0 {
-            p.set_note(step, Note {
-                frequency: freq,
-                duration: lead_beats,
-                voice: 0,
-                waveform: Waveform::Sawtooth,
-                pulse_width: None,
-                slide_to: bend,
-            });
+            p.set_note(
+                step,
+                Note {
+                    frequency: freq,
+                    duration: lead_beats,
+                    voice: 0,
+                    waveform: Waveform::Sawtooth,
+                    pulse_width: None,
+                    slide_to: bend,
+                },
+            );
         }
     }
     // Bass: eighth notes, octave up on beat 3.
@@ -872,14 +1023,17 @@ fn solo_bar(
     p.loop_pattern = false;
     for &(step, freq, bend, beats) in lead_line {
         if freq > 0.0 && step < 16 {
-            p.set_note(step, Note {
-                frequency: freq,
-                duration: beats,
-                voice: 0,
-                waveform: Waveform::Sawtooth,
-                pulse_width: None,
-                slide_to: bend,
-            });
+            p.set_note(
+                step,
+                Note {
+                    frequency: freq,
+                    duration: beats,
+                    voice: 0,
+                    waveform: Waveform::Sawtooth,
+                    pulse_width: None,
+                    slide_to: bend,
+                },
+            );
         }
     }
     for i in (0..16).step_by(2) {
@@ -901,26 +1055,54 @@ pub fn create_title_music() -> MusicTrack {
     track.rows_per_beat = 4.0;
 
     let em = heavy_bar(
-        &[(0, notes::E4, None), (4, notes::G4, None), (8, notes::B4, Some(notes::A4)), (12, notes::E4, None)],
-        1.6, notes::E2, &[0, 4, 8, 12],
+        &[
+            (0, notes::E4, None),
+            (4, notes::G4, None),
+            (8, notes::B4, Some(notes::A4)),
+            (12, notes::E4, None),
+        ],
+        1.6,
+        notes::E2,
+        &[0, 4, 8, 12],
     );
     let c = heavy_bar(
-        &[(0, notes::C5, None), (4, notes::B4, None), (8, notes::G4, None), (12, notes::E4, None)],
-        1.6, notes::C2, &[0, 4, 8, 12],
+        &[
+            (0, notes::C5, None),
+            (4, notes::B4, None),
+            (8, notes::G4, None),
+            (12, notes::E4, None),
+        ],
+        1.6,
+        notes::C2,
+        &[0, 4, 8, 12],
     );
     let g = heavy_bar(
-        &[(0, notes::G4, None), (4, notes::D5, None), (8, notes::B4, None), (12, notes::G4, None)],
-        1.6, notes::G2, &[0, 4, 8, 12],
+        &[
+            (0, notes::G4, None),
+            (4, notes::D5, None),
+            (8, notes::B4, None),
+            (12, notes::G4, None),
+        ],
+        1.6,
+        notes::G2,
+        &[0, 4, 8, 12],
     );
     let d = heavy_bar(
-        &[(0, notes::D5, None), (4, notes::A4, None), (8, notes::FS4, Some(notes::A4)), (12, notes::D5, None)],
-        1.6, notes::D2, &[0, 4, 8, 12],
+        &[
+            (0, notes::D5, None),
+            (4, notes::A4, None),
+            (8, notes::FS4, Some(notes::A4)),
+            (12, notes::D5, None),
+        ],
+        1.6,
+        notes::D2,
+        &[0, 4, 8, 12],
     );
 
     track.add_pattern(em); // 0
-    track.add_pattern(c);  // 1
-    track.add_pattern(g);  // 2
-    track.add_pattern(d);  // 3
+    track.add_pattern(c); // 1
+    track.add_pattern(g); // 2
+    track.add_pattern(d); // 3
     track.pattern_order = vec![0, 1, 2, 3, 0, 1, 3, 3];
     track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
     track
@@ -936,19 +1118,55 @@ pub fn create_approach_music() -> MusicTrack {
     for i in 0..32 {
         let note_idx = i % 8;
         let freq = match note_idx {
-            0 => notes::C3, 1 => notes::D3, 2 => notes::DS3, 3 => notes::F3,
-            4 => notes::G3, 5 => notes::GS3, 6 => notes::AS3, _ => notes::C4,
+            0 => notes::C3,
+            1 => notes::D3,
+            2 => notes::DS3,
+            3 => notes::F3,
+            4 => notes::G3,
+            5 => notes::GS3,
+            6 => notes::AS3,
+            _ => notes::C4,
         };
         if i % 4 == 0 {
-            pat0.set_note(i, Note { frequency: freq, duration: 0.5, voice: 0, waveform: Waveform::Pulse, pulse_width: Some(0.3), slide_to: None });
+            pat0.set_note(
+                i,
+                Note {
+                    frequency: freq,
+                    duration: 0.5,
+                    voice: 0,
+                    waveform: Waveform::Pulse,
+                    pulse_width: Some(0.3),
+                    slide_to: None,
+                },
+            );
         }
     }
     // Voice 1: Sub-bass drone
-    pat0.set_note(0, Note { frequency: notes::C1, duration: 4.0, voice: 1, waveform: Waveform::Triangle, pulse_width: None, slide_to: None });
+    pat0.set_note(
+        0,
+        Note {
+            frequency: notes::C1,
+            duration: 4.0,
+            voice: 1,
+            waveform: Waveform::Triangle,
+            pulse_width: None,
+            slide_to: None,
+        },
+    );
     // Voice 2: Hi-hat pattern
     for i in 0..32 {
         if i % 2 == 0 {
-            pat0.set_note(i, Note { frequency: 2000.0, duration: 0.1, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None });
+            pat0.set_note(
+                i,
+                Note {
+                    frequency: 2000.0,
+                    duration: 0.1,
+                    voice: 2,
+                    waveform: Waveform::Noise,
+                    pulse_width: None,
+                    slide_to: None,
+                },
+            );
         }
     }
     track.add_pattern(pat0);
@@ -964,62 +1182,133 @@ pub fn create_surface_music() -> MusicTrack {
 
     // Em: low pedal chug under a lead hook.
     let em = heavy_bar(
-        &[(0, notes::E4, None), (8, notes::G4, Some(notes::A4)), (12, notes::E4, None)],
-        1.2, notes::E2, &[0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14],
+        &[
+            (0, notes::E4, None),
+            (8, notes::G4, Some(notes::A4)),
+            (12, notes::E4, None),
+        ],
+        1.2,
+        notes::E2,
+        &[0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14],
     );
     // Em variation.
     let em2 = heavy_bar(
-        &[(0, notes::B4, None), (6, notes::A4, None), (8, notes::G4, None), (14, notes::E4, None)],
-        1.2, notes::E2, &[0, 2, 3, 6, 8, 10, 11, 14],
+        &[
+            (0, notes::B4, None),
+            (6, notes::A4, None),
+            (8, notes::G4, None),
+            (14, notes::E4, None),
+        ],
+        1.2,
+        notes::E2,
+        &[0, 2, 3, 6, 8, 10, 11, 14],
     );
     // C.
     let c = heavy_bar(
-        &[(0, notes::C5, Some(notes::D5)), (8, notes::B4, None), (12, notes::G4, None)],
-        1.2, notes::C2, &[0, 1, 2, 4, 6, 8, 10, 12, 14],
+        &[
+            (0, notes::C5, Some(notes::D5)),
+            (8, notes::B4, None),
+            (12, notes::G4, None),
+        ],
+        1.2,
+        notes::C2,
+        &[0, 1, 2, 4, 6, 8, 10, 12, 14],
     );
     // D.
     let d = heavy_bar(
-        &[(0, notes::D5, None), (6, notes::A4, None), (8, notes::FS4, None), (12, notes::D5, None)],
-        1.2, notes::D2, &[0, 2, 3, 6, 8, 9, 11, 14],
+        &[
+            (0, notes::D5, None),
+            (6, notes::A4, None),
+            (8, notes::FS4, None),
+            (12, notes::D5, None),
+        ],
+        1.2,
+        notes::D2,
+        &[0, 2, 3, 6, 8, 9, 11, 14],
     );
     // Breakdown: half-time, one big bend.
     let brk = heavy_bar(&[(0, notes::E4, Some(notes::E5))], 3.0, notes::E2, &[0, 8]);
     // Build back in.
-    let build = heavy_bar(&[(12, notes::B4, None)], 1.0, notes::E2, &[0, 4, 8, 10, 12, 13, 14, 15]);
+    let build = heavy_bar(
+        &[(12, notes::B4, None)],
+        1.0,
+        notes::E2,
+        &[0, 4, 8, 10, 12, 13, 14, 15],
+    );
 
     // Lead solo: ascending phrase, high bend, descending shred, climax.
-    let solo1 = solo_bar(&[
-        (0, notes::E4, None, 0.5), (2, notes::G4, None, 0.5), (3, notes::A4, None, 0.5),
-        (4, notes::B4, Some(notes::D5), 1.0), (6, notes::A4, None, 0.5), (7, notes::G4, None, 0.5),
-        (8, notes::E4, None, 0.5), (10, notes::G4, None, 0.5), (11, notes::A4, None, 0.5),
-        (12, notes::B4, None, 0.5), (13, notes::D5, None, 0.5), (14, notes::B4, Some(notes::D5), 1.0),
-    ], notes::E2, &[0, 8]);
-    let solo2 = solo_bar(&[
-        (0, notes::G5, None, 0.5), (2, notes::E5, None, 0.5), (4, notes::D5, Some(notes::E5), 2.0),
-        (8, notes::B4, None, 0.5), (9, notes::A4, None, 0.5), (10, notes::G4, None, 0.5),
-        (12, notes::A4, Some(notes::B4), 1.5),
-    ], notes::C2, &[0, 4, 8, 12]);
-    let solo3 = solo_bar(&[
-        (0, notes::E5, None, 0.25), (1, notes::D5, None, 0.25), (2, notes::B4, None, 0.25), (3, notes::A4, None, 0.25),
-        (4, notes::G4, None, 0.25), (5, notes::E4, None, 0.25), (6, notes::D4, None, 0.25), (7, notes::E4, None, 0.25),
-        (8, notes::G4, None, 0.5), (10, notes::A4, None, 0.5), (12, notes::B4, None, 0.5), (14, notes::D5, None, 0.5),
-    ], notes::D2, &[0, 8]);
-    let solo4 = solo_bar(&[
-        (0, notes::E5, Some(notes::G5), 2.5), (6, notes::D5, None, 0.5),
-        (8, notes::B4, None, 0.5), (10, notes::E5, None, 0.5), (12, notes::G5, Some(notes::A5), 2.0),
-    ], notes::E2, &[0, 4, 8, 12]);
+    let solo1 = solo_bar(
+        &[
+            (0, notes::E4, None, 0.5),
+            (2, notes::G4, None, 0.5),
+            (3, notes::A4, None, 0.5),
+            (4, notes::B4, Some(notes::D5), 1.0),
+            (6, notes::A4, None, 0.5),
+            (7, notes::G4, None, 0.5),
+            (8, notes::E4, None, 0.5),
+            (10, notes::G4, None, 0.5),
+            (11, notes::A4, None, 0.5),
+            (12, notes::B4, None, 0.5),
+            (13, notes::D5, None, 0.5),
+            (14, notes::B4, Some(notes::D5), 1.0),
+        ],
+        notes::E2,
+        &[0, 8],
+    );
+    let solo2 = solo_bar(
+        &[
+            (0, notes::G5, None, 0.5),
+            (2, notes::E5, None, 0.5),
+            (4, notes::D5, Some(notes::E5), 2.0),
+            (8, notes::B4, None, 0.5),
+            (9, notes::A4, None, 0.5),
+            (10, notes::G4, None, 0.5),
+            (12, notes::A4, Some(notes::B4), 1.5),
+        ],
+        notes::C2,
+        &[0, 4, 8, 12],
+    );
+    let solo3 = solo_bar(
+        &[
+            (0, notes::E5, None, 0.25),
+            (1, notes::D5, None, 0.25),
+            (2, notes::B4, None, 0.25),
+            (3, notes::A4, None, 0.25),
+            (4, notes::G4, None, 0.25),
+            (5, notes::E4, None, 0.25),
+            (6, notes::D4, None, 0.25),
+            (7, notes::E4, None, 0.25),
+            (8, notes::G4, None, 0.5),
+            (10, notes::A4, None, 0.5),
+            (12, notes::B4, None, 0.5),
+            (14, notes::D5, None, 0.5),
+        ],
+        notes::D2,
+        &[0, 8],
+    );
+    let solo4 = solo_bar(
+        &[
+            (0, notes::E5, Some(notes::G5), 2.5),
+            (6, notes::D5, None, 0.5),
+            (8, notes::B4, None, 0.5),
+            (10, notes::E5, None, 0.5),
+            (12, notes::G5, Some(notes::A5), 2.0),
+        ],
+        notes::E2,
+        &[0, 4, 8, 12],
+    );
 
-    track.add_pattern(em);     // 0
-    track.add_pattern(em2);    // 1
-    track.add_pattern(c);      // 2
-    track.add_pattern(d);      // 3
-    track.add_pattern(brk);    // 4
-    track.add_pattern(build);  // 5
-    track.add_pattern(solo1);  // 6
-    track.add_pattern(solo2);  // 7
-    track.add_pattern(solo3);  // 8
-    track.add_pattern(solo4);  // 9
-    // verse, chorus, verse, chorus, breakdown+build, SOLO, final chorus
+    track.add_pattern(em); // 0
+    track.add_pattern(em2); // 1
+    track.add_pattern(c); // 2
+    track.add_pattern(d); // 3
+    track.add_pattern(brk); // 4
+    track.add_pattern(build); // 5
+    track.add_pattern(solo1); // 6
+    track.add_pattern(solo2); // 7
+    track.add_pattern(solo3); // 8
+    track.add_pattern(solo4); // 9
+                              // verse, chorus, verse, chorus, breakdown+build, SOLO, final chorus
     track.pattern_order = vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 3, 3];
     track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
     track
@@ -1030,13 +1319,40 @@ pub fn create_reactor_music() -> MusicTrack {
     let mut track = MusicTrack::new(80.0);
     track.rows_per_beat = 4.0;
 
-    let em = heavy_bar(&[(0, notes::E4, None), (6, notes::FS4, Some(notes::G4)), (12, notes::E4, None)], 2.0, notes::E2, &[0, 3, 8, 11]);
-    let c = heavy_bar(&[(0, notes::C4, None), (6, notes::D4, None), (12, notes::C4, None)], 2.0, notes::C2, &[0, 3, 8, 11]);
-    let d = heavy_bar(&[(0, notes::D4, None), (6, notes::E4, Some(notes::FS4)), (12, notes::D4, None)], 2.0, notes::D2, &[0, 3, 8, 11]);
+    let em = heavy_bar(
+        &[
+            (0, notes::E4, None),
+            (6, notes::FS4, Some(notes::G4)),
+            (12, notes::E4, None),
+        ],
+        2.0,
+        notes::E2,
+        &[0, 3, 8, 11],
+    );
+    let c = heavy_bar(
+        &[
+            (0, notes::C4, None),
+            (6, notes::D4, None),
+            (12, notes::C4, None),
+        ],
+        2.0,
+        notes::C2,
+        &[0, 3, 8, 11],
+    );
+    let d = heavy_bar(
+        &[
+            (0, notes::D4, None),
+            (6, notes::E4, Some(notes::FS4)),
+            (12, notes::D4, None),
+        ],
+        2.0,
+        notes::D2,
+        &[0, 3, 8, 11],
+    );
 
     track.add_pattern(em); // 0
-    track.add_pattern(c);  // 1
-    track.add_pattern(d);  // 2
+    track.add_pattern(c); // 1
+    track.add_pattern(d); // 2
     track.pattern_order = vec![0, 0, 1, 2, 0, 0, 1, 2];
     track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
     track
@@ -1047,13 +1363,55 @@ pub fn create_escape_music() -> MusicTrack {
     let mut track = MusicTrack::new(168.0);
     track.rows_per_beat = 4.0;
 
-    let em = heavy_bar(&[(0, notes::E5, None), (2, notes::G5, None), (4, notes::E5, None), (6, notes::B4, None), (8, notes::G5, None), (10, notes::E5, None), (12, notes::B4, None), (14, notes::E5, None)], 0.3, notes::E2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-    let c = heavy_bar(&[(0, notes::C5, None), (2, notes::E5, None), (4, notes::G5, None), (6, notes::C5, None), (8, notes::G4, None), (10, notes::E4, None), (12, notes::G4, None), (14, notes::C5, None)], 0.3, notes::C2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-    let d = heavy_bar(&[(0, notes::D5, None), (2, notes::FS5, None), (4, notes::A5, None), (6, notes::D5, None), (8, notes::A4, None), (10, notes::FS4, None), (12, notes::A4, None), (14, notes::D5, None)], 0.3, notes::D2, &[0, 2, 4, 6, 8, 10, 12, 14]);
+    let em = heavy_bar(
+        &[
+            (0, notes::E5, None),
+            (2, notes::G5, None),
+            (4, notes::E5, None),
+            (6, notes::B4, None),
+            (8, notes::G5, None),
+            (10, notes::E5, None),
+            (12, notes::B4, None),
+            (14, notes::E5, None),
+        ],
+        0.3,
+        notes::E2,
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    );
+    let c = heavy_bar(
+        &[
+            (0, notes::C5, None),
+            (2, notes::E5, None),
+            (4, notes::G5, None),
+            (6, notes::C5, None),
+            (8, notes::G4, None),
+            (10, notes::E4, None),
+            (12, notes::G4, None),
+            (14, notes::C5, None),
+        ],
+        0.3,
+        notes::C2,
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    );
+    let d = heavy_bar(
+        &[
+            (0, notes::D5, None),
+            (2, notes::FS5, None),
+            (4, notes::A5, None),
+            (6, notes::D5, None),
+            (8, notes::A4, None),
+            (10, notes::FS4, None),
+            (12, notes::A4, None),
+            (14, notes::D5, None),
+        ],
+        0.3,
+        notes::D2,
+        &[0, 2, 4, 6, 8, 10, 12, 14],
+    );
 
     track.add_pattern(em); // 0
-    track.add_pattern(c);  // 1
-    track.add_pattern(d);  // 2
+    track.add_pattern(c); // 1
+    track.add_pattern(d); // 2
     track.pattern_order = vec![0, 1, 2, 0, 1, 2, 2, 2];
     track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
     track
@@ -1066,23 +1424,99 @@ pub fn create_bonus_music() -> MusicTrack {
     let mut pat0 = Pattern::new(16);
     pat0.step_len = 0.25;
     // Voice 0: Happy major melody
-    let melody = [notes::C5, notes::E5, notes::G5, notes::C6, notes::A5, notes::G5, notes::E5, notes::C5,
-                  notes::F4, notes::A4, notes::C5, notes::F5, notes::E5, notes::D5, notes::C5, 0.0];
+    let melody = [
+        notes::C5,
+        notes::E5,
+        notes::G5,
+        notes::C6,
+        notes::A5,
+        notes::G5,
+        notes::E5,
+        notes::C5,
+        notes::F4,
+        notes::A4,
+        notes::C5,
+        notes::F5,
+        notes::E5,
+        notes::D5,
+        notes::C5,
+        0.0,
+    ];
     for (i, &freq) in melody.iter().enumerate() {
         if freq > 0.0 {
-            pat0.set_note(i, Note { frequency: freq, duration: 0.5, voice: 0, waveform: Waveform::Triangle, pulse_width: None, slide_to: None });
+            pat0.set_note(
+                i,
+                Note {
+                    frequency: freq,
+                    duration: 0.5,
+                    voice: 0,
+                    waveform: Waveform::Triangle,
+                    pulse_width: None,
+                    slide_to: None,
+                },
+            );
         }
     }
     // Voice 1: Walking bass
-    let bass = [notes::C3, notes::E3, notes::G3, notes::C4, notes::A3, notes::F3, notes::D3, notes::G3,
-                notes::F3, notes::A3, notes::C4, notes::F4, notes::E3, notes::D3, notes::C3, notes::G3];
+    let bass = [
+        notes::C3,
+        notes::E3,
+        notes::G3,
+        notes::C4,
+        notes::A3,
+        notes::F3,
+        notes::D3,
+        notes::G3,
+        notes::F3,
+        notes::A3,
+        notes::C4,
+        notes::F4,
+        notes::E3,
+        notes::D3,
+        notes::C3,
+        notes::G3,
+    ];
     for (i, &freq) in bass.iter().enumerate() {
-        pat0.set_note(i, Note { frequency: freq, duration: 0.5, voice: 1, waveform: Waveform::Sawtooth, pulse_width: None, slide_to: None });
+        pat0.set_note(
+            i,
+            Note {
+                frequency: freq,
+                duration: 0.5,
+                voice: 1,
+                waveform: Waveform::Sawtooth,
+                pulse_width: None,
+                slide_to: None,
+            },
+        );
     }
     // Voice 2: Light percussion
     for i in 0..16 {
-        if i % 4 == 0 { pat0.set_note(i, Note { frequency: 80.0, duration: 0.1, voice: 2, waveform: Waveform::Triangle, pulse_width: None, slide_to: None }); }
-        if i % 4 == 2 { pat0.set_note(i, Note { frequency: 500.0, duration: 0.05, voice: 2, waveform: Waveform::Noise, pulse_width: None, slide_to: None }); }
+        if i % 4 == 0 {
+            pat0.set_note(
+                i,
+                Note {
+                    frequency: 80.0,
+                    duration: 0.1,
+                    voice: 2,
+                    waveform: Waveform::Triangle,
+                    pulse_width: None,
+                    slide_to: None,
+                },
+            );
+        }
+        if i % 4 == 2 {
+            pat0.set_note(
+                i,
+                Note {
+                    frequency: 500.0,
+                    duration: 0.05,
+                    voice: 2,
+                    waveform: Waveform::Noise,
+                    pulse_width: None,
+                    slide_to: None,
+                },
+            );
+        }
     }
     track.add_pattern(pat0);
     track.pattern_order = vec![0, 0];
@@ -1095,10 +1529,29 @@ pub fn create_gameover_music() -> MusicTrack {
     track.rows_per_beat = 4.0;
 
     // A slow descending minor cadence: Em - C - B - Em.
-    let e1 = solo_bar(&[(0, notes::E4, None, 2.0), (6, notes::G4, Some(notes::FS4), 2.0)], notes::E2, &[0, 8]);
-    let c1 = solo_bar(&[(0, notes::E4, None, 2.0), (6, notes::D4, None, 2.0)], notes::C2, &[0, 8]);
-    let b1 = solo_bar(&[(0, notes::D4, None, 2.0), (6, notes::B3, None, 2.0)], notes::B2, &[0, 8]);
-    let e2 = solo_bar(&[(0, notes::A3, None, 2.0), (6, notes::E3, None, 3.0)], notes::E2, &[0, 8]);
+    let e1 = solo_bar(
+        &[
+            (0, notes::E4, None, 2.0),
+            (6, notes::G4, Some(notes::FS4), 2.0),
+        ],
+        notes::E2,
+        &[0, 8],
+    );
+    let c1 = solo_bar(
+        &[(0, notes::E4, None, 2.0), (6, notes::D4, None, 2.0)],
+        notes::C2,
+        &[0, 8],
+    );
+    let b1 = solo_bar(
+        &[(0, notes::D4, None, 2.0), (6, notes::B3, None, 2.0)],
+        notes::B2,
+        &[0, 8],
+    );
+    let e2 = solo_bar(
+        &[(0, notes::A3, None, 2.0), (6, notes::E3, None, 3.0)],
+        notes::E2,
+        &[0, 8],
+    );
 
     track.add_pattern(e1); // 0
     track.add_pattern(c1); // 1
@@ -1115,10 +1568,48 @@ pub fn create_victory_music() -> MusicTrack {
     track.rows_per_beat = 4.0;
 
     // E - A - B - E power-chord fanfare with a rising lead.
-    let e1 = heavy_bar(&[(0, notes::E4, None), (4, notes::GS4, None), (8, notes::B4, None), (12, notes::E5, None)], 0.8, notes::E2, &[0, 4, 8, 12]);
-    let a1 = heavy_bar(&[(0, notes::A4, None), (4, notes::CS5, None), (8, notes::E5, None), (12, notes::A5, None)], 0.8, notes::A2, &[0, 4, 8, 12]);
-    let b1 = heavy_bar(&[(0, notes::B4, None), (4, notes::DS5, None), (8, notes::FS5, None), (12, notes::B5, None)], 0.8, notes::B2, &[0, 4, 8, 12]);
-    let e2 = solo_bar(&[(0, notes::E5, None, 1.0), (4, notes::GS5, None, 1.0), (8, notes::B5, Some(notes::E5), 2.0)], notes::E2, &[0, 4, 8, 12]);
+    let e1 = heavy_bar(
+        &[
+            (0, notes::E4, None),
+            (4, notes::GS4, None),
+            (8, notes::B4, None),
+            (12, notes::E5, None),
+        ],
+        0.8,
+        notes::E2,
+        &[0, 4, 8, 12],
+    );
+    let a1 = heavy_bar(
+        &[
+            (0, notes::A4, None),
+            (4, notes::CS5, None),
+            (8, notes::E5, None),
+            (12, notes::A5, None),
+        ],
+        0.8,
+        notes::A2,
+        &[0, 4, 8, 12],
+    );
+    let b1 = heavy_bar(
+        &[
+            (0, notes::B4, None),
+            (4, notes::DS5, None),
+            (8, notes::FS5, None),
+            (12, notes::B5, None),
+        ],
+        0.8,
+        notes::B2,
+        &[0, 4, 8, 12],
+    );
+    let e2 = solo_bar(
+        &[
+            (0, notes::E5, None, 1.0),
+            (4, notes::GS5, None, 1.0),
+            (8, notes::B5, Some(notes::E5), 2.0),
+        ],
+        notes::E2,
+        &[0, 4, 8, 12],
+    );
 
     track.add_pattern(e1); // 0
     track.add_pattern(a1); // 1
@@ -1147,11 +1638,11 @@ pub struct ExplosionParticle {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ExplosionType {
-    Small,     // Surface detail destroyed
-    Medium,    // Enemy killed
-    Large,     // Reactor pod / major
-    Massive,   // Dreadnought explosion
-    Flush,     // Toilet theme special
+    Small,   // Surface detail destroyed
+    Medium,  // Enemy killed
+    Large,   // Reactor pod / major
+    Massive, // Dreadnought explosion
+    Flush,   // Toilet theme special
 }
 
 impl ExplosionParticle {
@@ -1287,6 +1778,12 @@ pub struct ScreenEffects {
     pub shake_duration: f32,
 }
 
+impl Default for ScreenEffects {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ScreenEffects {
     pub fn new() -> Self {
         Self {
@@ -1339,7 +1836,7 @@ impl ScreenEffects {
                 self.flash_color.r,
                 self.flash_color.g,
                 self.flash_color.b,
-                self.flash_intensity * 0.6
+                self.flash_intensity * 0.6,
             );
             draw_rectangle(0.0, 0.0, 320.0, 200.0, color);
         }

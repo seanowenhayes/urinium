@@ -421,7 +421,11 @@ impl Manta {
     }
 
     fn radius(&self) -> f32 {
-        if self.edge_on { 3.0 } else { 7.0 }
+        if self.edge_on {
+            3.0
+        } else {
+            7.0
+        }
     }
 }
 
@@ -434,19 +438,64 @@ fn build_level(index: usize) -> Level {
 
     let walls = vec![
         // Gate with a central gap.
-        Wall { x: 380.0, y: HULL_TOP, w: 16.0, h: 54.0 },
-        Wall { x: 380.0, y: 120.0, w: 16.0, h: 54.0 },
+        Wall {
+            x: 380.0,
+            y: HULL_TOP,
+            w: 16.0,
+            h: 54.0,
+        },
+        Wall {
+            x: 380.0,
+            y: 120.0,
+            w: 16.0,
+            h: 54.0,
+        },
         // Central pillar: go over or under.
-        Wall { x: 760.0, y: 68.0, w: 16.0, h: 64.0 },
+        Wall {
+            x: 760.0,
+            y: 68.0,
+            w: 16.0,
+            h: 64.0,
+        },
         // Narrow slit: only fits when rolled edge-on.
-        Wall { x: 1150.0, y: HULL_TOP, w: 16.0, h: 66.0 },
-        Wall { x: 1150.0, y: 102.0, w: 16.0, h: 72.0 },
+        Wall {
+            x: 1150.0,
+            y: HULL_TOP,
+            w: 16.0,
+            h: 66.0,
+        },
+        Wall {
+            x: 1150.0,
+            y: 102.0,
+            w: 16.0,
+            h: 72.0,
+        },
         // Long corridor.
-        Wall { x: 1550.0, y: HULL_TOP, w: 200.0, h: 30.0 },
-        Wall { x: 1550.0, y: 144.0, w: 200.0, h: 30.0 },
+        Wall {
+            x: 1550.0,
+            y: HULL_TOP,
+            w: 200.0,
+            h: 30.0,
+        },
+        Wall {
+            x: 1550.0,
+            y: 144.0,
+            w: 200.0,
+            h: 30.0,
+        },
         // Final gate before the runway.
-        Wall { x: 2000.0, y: HULL_TOP, w: 16.0, h: 70.0 },
-        Wall { x: 2000.0, y: 116.0, w: 16.0, h: 58.0 },
+        Wall {
+            x: 2000.0,
+            y: HULL_TOP,
+            w: 16.0,
+            h: 70.0,
+        },
+        Wall {
+            x: 2000.0,
+            y: 116.0,
+            w: 16.0,
+            h: 58.0,
+        },
     ];
 
     let mut targets = Vec::new();
@@ -474,9 +523,21 @@ fn build_level(index: usize) -> Level {
     add(TargetKind::ToiletBrush, 2080.0, 104.0, &mut seed); // behind final gate
 
     let ports = vec![
-        DronePort { x: 560.0, y: 100.0, phase: 0.0 },
-        DronePort { x: 1320.0, y: 44.0, phase: 1.3 },
-        DronePort { x: 1760.0, y: 158.0, phase: 2.1 },
+        DronePort {
+            x: 560.0,
+            y: 100.0,
+            phase: 0.0,
+        },
+        DronePort {
+            x: 1320.0,
+            y: 44.0,
+            phase: 1.3,
+        },
+        DronePort {
+            x: 1760.0,
+            y: 158.0,
+            phase: 2.1,
+        },
     ];
 
     let runway = (2200.0, 78.0, 170.0, 44.0);
@@ -501,7 +562,11 @@ fn build_level(index: usize) -> Level {
         narrow: vec![(1150.0, 97.0)],
         hull: theme::theme_for(index).hull,
         hull_dark: theme::theme_for(index).hull_dark,
-        seam: mix(theme::theme_for(index).hull, theme::theme_for(index).hull_dark, 0.5),
+        seam: mix(
+            theme::theme_for(index).hull,
+            theme::theme_for(index).hull_dark,
+            0.5,
+        ),
         accent: theme::theme_for(index).accent,
         space: theme::theme_for(index).space,
     }
@@ -663,7 +728,8 @@ impl ScrollGame {
 
     fn spawn_parked(&mut self) {
         for &(x, y) in &self.level.parked {
-            self.enemies.push(Enemy::new(EnemyKind::Parked, x, y, 0.0, 0.0, 1.0, x * 0.01));
+            self.enemies
+                .push(Enemy::new(EnemyKind::Parked, x, y, 0.0, 0.0, 1.0, x * 0.01));
         }
     }
 
@@ -679,7 +745,13 @@ impl ScrollGame {
     }
 
     fn burst(&mut self, x: f32, y: f32, big: bool) {
-        self.bursts.push(Burst { x, y, life: 0.45, max: 0.45, big });
+        self.bursts.push(Burst {
+            x,
+            y,
+            life: 0.45,
+            max: 0.45,
+            big,
+        });
     }
 
     fn damage_player(&mut self) {
@@ -691,7 +763,8 @@ impl ScrollGame {
         self.shake = 7.0;
         self.manta.speed = -self.manta.facing * 55.0;
         self.manta.backward_roll = self.manta.backward_roll.max(0.42);
-        self.manta.x = (self.manta.x - self.manta.facing * 26.0).clamp(8.0, self.level.length - 8.0);
+        self.manta.x =
+            (self.manta.x - self.manta.facing * 26.0).clamp(8.0, self.level.length - 8.0);
         self.burst(self.manta.x, self.manta.y, true);
         self.audio.sfx(SfxType::ExplosionMedium);
 
@@ -822,10 +895,18 @@ impl ScrollGame {
         }
 
         // ---- timers ----
-        if self.manta.invuln > 0.0 { self.manta.invuln -= dt; }
-        if self.manta.backward_roll > 0.0 { self.manta.backward_roll -= dt; }
-        if self.manta.fire_cd > 0.0 { self.manta.fire_cd -= dt; }
-        if self.shake > 0.0 { self.shake = (self.shake - dt * 18.0).max(0.0); }
+        if self.manta.invuln > 0.0 {
+            self.manta.invuln -= dt;
+        }
+        if self.manta.backward_roll > 0.0 {
+            self.manta.backward_roll -= dt;
+        }
+        if self.manta.fire_cd > 0.0 {
+            self.manta.fire_cd -= dt;
+        }
+        if self.shake > 0.0 {
+            self.shake = (self.shake - dt * 18.0).max(0.0);
+        }
 
         // ---- 90 degree roll (edge-on) ----
         // Hold Shift to go edge-on, or Fire + Up/Down (the original combo).
@@ -838,7 +919,11 @@ impl ScrollGame {
         if input_dir != 0.0 {
             self.manta.speed += input_dir * ACCEL * dt;
         } else {
-            let cruise = if self.manta.speed >= 0.0 { CRUISE } else { -CRUISE };
+            let cruise = if self.manta.speed >= 0.0 {
+                CRUISE
+            } else {
+                -CRUISE
+            };
             self.manta.speed += (cruise - self.manta.speed) * (3.0 * dt).min(1.0);
         }
         self.manta.speed = self.manta.speed.clamp(-MAX_SPEED, MAX_SPEED);
@@ -875,8 +960,20 @@ impl ScrollGame {
             let f = self.manta.facing;
             let mx = self.manta.x;
             let my = self.manta.y;
-            self.projectiles.push(Projectile { x: mx + f * 10.0, y: my - 3.0, vx: f * PROJ_SPEED, vy: 0.0, life: 0.9 });
-            self.projectiles.push(Projectile { x: mx + f * 10.0, y: my + 3.0, vx: f * PROJ_SPEED, vy: 0.0, life: 0.9 });
+            self.projectiles.push(Projectile {
+                x: mx + f * 10.0,
+                y: my - 3.0,
+                vx: f * PROJ_SPEED,
+                vy: 0.0,
+                life: 0.9,
+            });
+            self.projectiles.push(Projectile {
+                x: mx + f * 10.0,
+                y: my + 3.0,
+                vx: f * PROJ_SPEED,
+                vy: 0.0,
+                life: 0.9,
+            });
             self.audio.sfx(SfxType::Fire);
         }
 
@@ -923,8 +1020,10 @@ impl ScrollGame {
         }
         // Shots stop at walls.
         let walls = &self.level.walls;
-        self.projectiles.retain(|p| p.life > 0.0 && !walls.iter().any(|w| point_in_rect(p.x, p.y, w.rect())));
-        self.enemy_shots.retain(|p| p.life > 0.0 && !walls.iter().any(|w| point_in_rect(p.x, p.y, w.rect())));
+        self.projectiles
+            .retain(|p| p.life > 0.0 && !walls.iter().any(|w| point_in_rect(p.x, p.y, w.rect())));
+        self.enemy_shots
+            .retain(|p| p.life > 0.0 && !walls.iter().any(|w| point_in_rect(p.x, p.y, w.rect())));
     }
 
     fn update_enemies(&mut self, dt: f32) {
@@ -995,7 +1094,13 @@ impl ScrollGame {
         }
 
         for (x, y, vx, vy) in shots {
-            self.enemy_shots.push(Projectile { x, y, vx, vy, life: 2.5 });
+            self.enemy_shots.push(Projectile {
+                x,
+                y,
+                vx,
+                vy,
+                life: 2.5,
+            });
         }
         self.enemies.retain(|e| e.active);
     }
@@ -1056,8 +1161,20 @@ impl ScrollGame {
         if self.elite_timer <= 0.0 {
             self.elite_timer = 15.0;
             let ahead = if self.manta.facing >= 0.0 { 1.0 } else { -1.0 };
-            let x = if ahead > 0.0 { self.camera_x + SCREEN_W + 20.0 } else { self.camera_x - 20.0 };
-            self.enemies.push(Enemy::new(EnemyKind::Elite, x, self.manta.y, -ahead * 60.0, 0.0, 0.8, 0.0));
+            let x = if ahead > 0.0 {
+                self.camera_x + SCREEN_W + 20.0
+            } else {
+                self.camera_x - 20.0
+            };
+            self.enemies.push(Enemy::new(
+                EnemyKind::Elite,
+                x,
+                self.manta.y,
+                -ahead * 60.0,
+                0.0,
+                0.8,
+                0.0,
+            ));
         }
 
         // Defence ports release homing drones when the Manta is near.
@@ -1067,7 +1184,14 @@ impl ScrollGame {
             let mut released = false;
             for p in &self.level.ports {
                 if (p.x - self.manta.x).abs() < 230.0 && self.drones.len() < 6 {
-                    self.drones.push(Drone { x: p.x, y: p.y, vx: 0.0, vy: 0.0, life: 7.0, spin: 0.0 });
+                    self.drones.push(Drone {
+                        x: p.x,
+                        y: p.y,
+                        vx: 0.0,
+                        vy: 0.0,
+                        life: 7.0,
+                        spin: 0.0,
+                    });
                     released = true;
                 }
             }
@@ -1327,7 +1451,8 @@ impl ScrollGame {
         self.manta.x = (self.manta.x + 70.0 * dt).min(self.level.length - 20.0);
         self.manta.engine += dt * 6.0;
         let mid = (HULL_TOP + HULL_BOTTOM) * 0.5;
-        self.manta.y = (self.manta.y + (mid - self.manta.y) * dt).clamp(HULL_TOP + 8.0, HULL_BOTTOM - 8.0);
+        self.manta.y =
+            (self.manta.y + (mid - self.manta.y) * dt).clamp(HULL_TOP + 8.0, HULL_BOTTOM - 8.0);
 
         if self.escape_timer <= 0.0 {
             let next = self.level_index + 1;
@@ -1375,7 +1500,10 @@ impl ScrollGame {
 
         let shake = if self.shake > 0.0 {
             let a = self.time * 60.0;
-            vec2(a.sin() * self.shake * 0.4, (a * 1.7).cos() * self.shake * 0.4)
+            vec2(
+                a.sin() * self.shake * 0.4,
+                (a * 1.7).cos() * self.shake * 0.4,
+            )
         } else {
             Vec2::ZERO
         };
@@ -1392,7 +1520,7 @@ impl ScrollGame {
         for &(nx, ny) in &self.level.narrow {
             let x = nx - ox;
             let y = ny + oy;
-            if x < -24.0 || x > SCREEN_W + 24.0 {
+            if !(-24.0..=SCREEN_W + 24.0).contains(&x) {
                 continue;
             }
             let blink = 0.5 + 0.5 * (self.time * 6.0).sin();
@@ -1404,8 +1532,18 @@ impl ScrollGame {
                 dx += 10.0;
             }
             // Arrows pointing in on both sides.
-            draw_triangle(Vec2::new(x - 20.0, y - 5.0), Vec2::new(x - 20.0, y + 5.0), Vec2::new(x - 11.0, y), c);
-            draw_triangle(Vec2::new(x + 20.0, y - 5.0), Vec2::new(x + 20.0, y + 5.0), Vec2::new(x + 11.0, y), c);
+            draw_triangle(
+                Vec2::new(x - 20.0, y - 5.0),
+                Vec2::new(x - 20.0, y + 5.0),
+                Vec2::new(x - 11.0, y),
+                c,
+            );
+            draw_triangle(
+                Vec2::new(x + 20.0, y - 5.0),
+                Vec2::new(x + 20.0, y + 5.0),
+                Vec2::new(x + 11.0, y),
+                c,
+            );
         }
         for p in &self.level.ports {
             self.draw_port(p, ox, oy);
@@ -1435,7 +1573,13 @@ impl ScrollGame {
             let t = 1.0 - b.life / b.max;
             let r = t * if b.big { 16.0 } else { 9.0 };
             let a = 1.0 - t;
-            draw_circle_lines(b.x - ox, b.y - oy, r, 2.0, Color::new(1.0, 0.8 * a + 0.2, 0.1, a));
+            draw_circle_lines(
+                b.x - ox,
+                b.y - oy,
+                r,
+                2.0,
+                Color::new(1.0, 0.8 * a + 0.2, 0.1, a),
+            );
         }
         self.draw_manta(ox, oy);
 
@@ -1470,7 +1614,13 @@ impl ScrollGame {
         draw_rectangle_lines(x, y, r.2, r.3, 1.5, self.level.accent);
         let mut cx = x + 6.0;
         while cx < x + r.2 - 6.0 {
-            draw_rectangle(cx, y + r.3 * 0.5 - 1.0, 8.0, 2.0, Color::new(0.9, 0.9, 0.9, 0.8));
+            draw_rectangle(
+                cx,
+                y + r.3 * 0.5 - 1.0,
+                8.0,
+                2.0,
+                Color::new(0.9, 0.9, 0.9, 0.8),
+            );
             cx += 16.0;
         }
         for i in 0..4 {
@@ -1504,7 +1654,7 @@ impl ScrollGame {
     fn draw_port(&self, p: &DronePort, ox: f32, oy: f32) {
         let x = p.x - ox;
         let y = p.y + oy;
-        if x < -12.0 || x > SCREEN_W + 12.0 {
+        if !(-12.0..=SCREEN_W + 12.0).contains(&x) {
             return;
         }
         draw_circle(x, y, 8.0, Color::new(0.25, 0.26, 0.30, 1.0));
@@ -1519,7 +1669,7 @@ impl ScrollGame {
         }
         let x = e.x - ox;
         let y = e.y + oy;
-        if x < -16.0 || x > SCREEN_W + 16.0 {
+        if !(-16.0..=SCREEN_W + 16.0).contains(&x) {
             return;
         }
         match e.kind {
@@ -1533,13 +1683,27 @@ impl ScrollGame {
                 draw_circle(x, y, 1.5, Color::new(1.0, 0.8, 0.4, 1.0));
             }
             EnemyKind::Elite => {
-                draw_poly(x, y, 4, 8.0, self.time * 2.0, Color::new(0.9, 0.15, 0.7, 1.0));
+                draw_poly(
+                    x,
+                    y,
+                    4,
+                    8.0,
+                    self.time * 2.0,
+                    Color::new(0.9, 0.15, 0.7, 1.0),
+                );
                 draw_circle(x, y, 2.5, WHITE);
             }
             EnemyKind::Parked => {
                 draw_rectangle(x - 6.0, y - 4.0, 12.0, 8.0, Color::new(0.8, 0.3, 0.2, 1.0));
                 draw_circle(x, y, 2.0, Color::new(1.0, 0.85, 0.3, 1.0));
-                draw_rectangle_lines(x - 6.0, y - 4.0, 12.0, 8.0, 1.0, Color::new(0.4, 0.1, 0.1, 1.0));
+                draw_rectangle_lines(
+                    x - 6.0,
+                    y - 4.0,
+                    12.0,
+                    8.0,
+                    1.0,
+                    Color::new(0.4, 0.1, 0.1, 1.0),
+                );
             }
         }
     }
@@ -1547,12 +1711,16 @@ impl ScrollGame {
     fn draw_drone(&self, d: &Drone, ox: f32, oy: f32) {
         let x = d.x - ox;
         let y = d.y + oy;
-        if x < -12.0 || x > SCREEN_W + 12.0 {
+        if !(-12.0..=SCREEN_W + 12.0).contains(&x) {
             return;
         }
         // Warning flash as it nears the end of its life.
         let warn = d.life < 2.0 && (self.time * 8.0) as i32 % 2 == 0;
-        let c = if warn { Color::new(1.0, 0.3, 0.2, 1.0) } else { Color::new(0.9, 0.9, 0.95, 1.0) };
+        let c = if warn {
+            Color::new(1.0, 0.3, 0.2, 1.0)
+        } else {
+            Color::new(0.9, 0.9, 0.95, 1.0)
+        };
         draw_poly(x, y, 6, 5.0, d.spin, c);
         draw_circle(x, y, 2.0, Color::new(1.0, 0.6, 0.1, 1.0));
     }
@@ -1560,7 +1728,7 @@ impl ScrollGame {
     fn draw_target(&self, t: &Target, ox: f32, oy: f32) {
         let x = t.x - ox;
         let y = t.y + oy;
-        if x < -14.0 || x > SCREEN_W + 14.0 {
+        if !(-14.0..=SCREEN_W + 14.0).contains(&x) {
             return;
         }
         let y = y + (self.time * 2.0 + t.phase).sin();
@@ -1586,12 +1754,31 @@ impl ScrollGame {
             TargetKind::AirFreshener => {
                 draw_rectangle(x - 4.0, y - 6.0, 8.0, 12.0, Color::new(0.2, 0.85, 0.4, 1.0));
                 draw_rectangle(x - 2.0, y - 9.0, 4.0, 3.0, Color::new(0.1, 0.5, 0.2, 1.0));
-                draw_rectangle_lines(x - 4.0, y - 6.0, 8.0, 12.0, 1.0, Color::new(0.1, 0.5, 0.2, 1.0));
+                draw_rectangle_lines(
+                    x - 4.0,
+                    y - 6.0,
+                    8.0,
+                    12.0,
+                    1.0,
+                    Color::new(0.1, 0.5, 0.2, 1.0),
+                );
             }
             TargetKind::Plunger => {
-                draw_rectangle(x - 1.0, y - 8.0, 2.0, 10.0, Color::new(0.65, 0.45, 0.2, 1.0));
+                draw_rectangle(
+                    x - 1.0,
+                    y - 8.0,
+                    2.0,
+                    10.0,
+                    Color::new(0.65, 0.45, 0.2, 1.0),
+                );
                 draw_circle(x, y + 4.0, 5.0, Color::new(0.75, 0.35, 0.15, 1.0));
-                draw_rectangle(x - 5.0, y + 4.0, 10.0, 3.0, Color::new(0.55, 0.25, 0.1, 1.0));
+                draw_rectangle(
+                    x - 5.0,
+                    y + 4.0,
+                    10.0,
+                    3.0,
+                    Color::new(0.55, 0.25, 0.1, 1.0),
+                );
             }
             TargetKind::ToiletBrush => {
                 draw_rectangle(x - 1.0, y - 9.0, 2.0, 8.0, Color::new(0.9, 0.9, 0.95, 1.0));
@@ -1599,8 +1786,21 @@ impl ScrollGame {
                 draw_rectangle(x - 4.0, y - 3.0, 8.0, 8.0, Color::new(0.7, 0.8, 0.9, 1.0));
             }
             TargetKind::ScrubberBot => {
-                draw_rectangle(x - 5.0, y - 5.0, 10.0, 10.0, Color::new(0.4, 0.45, 0.55, 1.0));
-                draw_rectangle_lines(x - 5.0, y - 5.0, 10.0, 10.0, 1.0, Color::new(0.2, 0.25, 0.35, 1.0));
+                draw_rectangle(
+                    x - 5.0,
+                    y - 5.0,
+                    10.0,
+                    10.0,
+                    Color::new(0.4, 0.45, 0.55, 1.0),
+                );
+                draw_rectangle_lines(
+                    x - 5.0,
+                    y - 5.0,
+                    10.0,
+                    10.0,
+                    1.0,
+                    Color::new(0.2, 0.25, 0.35, 1.0),
+                );
                 draw_circle(x, y, 2.0, Color::new(1.0, 0.3, 0.2, 1.0));
                 draw_rectangle(x - 6.0, y + 5.0, 12.0, 2.0, Color::new(0.9, 0.9, 0.5, 1.0));
             }
@@ -1675,7 +1875,7 @@ impl ScrollGame {
     }
 
     fn draw_hud(&self) {
-        draw_text(&format!("{:06}", self.score), 6.0, 12.0, 14.0, WHITE);
+        draw_text(format!("{:06}", self.score), 6.0, 12.0, 14.0, WHITE);
         let hi = format!("HI {:06}", self.hi);
         let d = measure_text(&hi, None, 14, 1.0);
         draw_text(&hi, SCREEN_W - d.width - 6.0, 12.0, 14.0, YELLOW);
@@ -1692,10 +1892,16 @@ impl ScrollGame {
         }
 
         let left = self.targets_left();
-        draw_text(&format!("TARGETS {:02}", left), 6.0, 196.0, 12.0, Color::new(0.8, 0.85, 0.9, 1.0));
+        draw_text(
+            format!("TARGETS {:02}", left),
+            6.0,
+            196.0,
+            12.0,
+            Color::new(0.8, 0.85, 0.9, 1.0),
+        );
         let enemies = self.enemies.iter().filter(|e| e.active).count();
         draw_text(
-            &format!("HOSTILES {:02}", enemies),
+            format!("HOSTILES {:02}", enemies),
             SCREEN_W - 80.0,
             196.0,
             12.0,
@@ -1704,11 +1910,17 @@ impl ScrollGame {
 
         let name = self.level.name;
         let d = measure_text(name, None, 12, 1.0);
-        draw_text(name, (SCREEN_W - d.width) / 2.0, 12.0, 12.0, Color::new(0.7, 0.7, 0.8, 1.0));
+        draw_text(
+            name,
+            (SCREEN_W - d.width) / 2.0,
+            12.0,
+            12.0,
+            Color::new(0.7, 0.7, 0.8, 1.0),
+        );
 
         if self.debug {
             draw_text(
-                &format!(
+                format!(
                     "X{:4.0} V{:4.0} Y{:3.0} L{} I{:.1} E{} D{} R{}",
                     self.manta.x,
                     self.manta.speed,
@@ -1733,7 +1945,11 @@ impl ScrollGame {
                     let txt = "NARROW GAP - HOLD SHIFT TO ROLL EDGE-ON";
                     let d = measure_text(txt, None, 10, 1.0);
                     let blink = (self.time * 5.0) as i32 % 2 == 0;
-                    let c = if blink { Color::new(1.0, 0.85, 0.15, 1.0) } else { Color::new(1.0, 1.0, 1.0, 1.0) };
+                    let c = if blink {
+                        Color::new(1.0, 0.85, 0.15, 1.0)
+                    } else {
+                        Color::new(1.0, 1.0, 1.0, 1.0)
+                    };
                     draw_text(txt, (SCREEN_W - d.width) / 2.0, 78.0, 10.0, c);
                     break;
                 }
@@ -1744,7 +1960,13 @@ impl ScrollGame {
         if !self.started {
             let txt = "TIP: HOLD SHIFT TO ROLL EDGE-ON FOR NARROW GAPS";
             let d = measure_text(txt, None, 10, 1.0);
-            draw_text(txt, (SCREEN_W - d.width) / 2.0, 126.0, 10.0, Color::new(0.7, 0.9, 1.0, 1.0));
+            draw_text(
+                txt,
+                (SCREEN_W - d.width) / 2.0,
+                126.0,
+                10.0,
+                Color::new(0.7, 0.9, 1.0, 1.0),
+            );
         }
 
         // Landing progress.
@@ -1786,7 +2008,13 @@ impl ScrollGame {
             // Countdown bar.
             let frac = (it.time_left / 15.0).clamp(0.0, 1.0);
             draw_rectangle(40.0, 46.0, 240.0, 8.0, Color::new(0.15, 0.15, 0.2, 1.0));
-            draw_rectangle(40.0, 46.0, 240.0 * frac, 8.0, if frac > 0.3 { GREEN } else { RED });
+            draw_rectangle(
+                40.0,
+                46.0,
+                240.0 * frac,
+                8.0,
+                if frac > 0.3 { GREEN } else { RED },
+            );
             draw_rectangle_lines(40.0, 46.0, 240.0, 8.0, 1.0, WHITE);
 
             // Timing track.
@@ -1804,13 +2032,23 @@ impl ScrollGame {
             draw_rectangle(tx + it.cursor * tw - 1.0, ty - 13.0, 2.0, 26.0, WHITE);
 
             if it.flash > 0.0 {
-                let (txt, c) = if it.flash_ok { ("PULL!", GREEN) } else { ("MISS", RED) };
+                let (txt, c) = if it.flash_ok {
+                    ("PULL!", GREEN)
+                } else {
+                    ("MISS", RED)
+                };
                 let d = measure_text(txt, None, 18, 1.0);
                 draw_text(txt, (SCREEN_W - d.width) / 2.0, 156.0, 18.0, c);
             }
 
-            draw_text(&format!("FUEL RODS: {}", it.rods), 40.0, 176.0, 14.0, WHITE);
-            draw_text(&format!("TIME: {:.1}", it.time_left.max(0.0)), 210.0, 176.0, 14.0, WHITE);
+            draw_text(format!("FUEL RODS: {}", it.rods), 40.0, 176.0, 14.0, WHITE);
+            draw_text(
+                format!("TIME: {:.1}", it.time_left.max(0.0)),
+                210.0,
+                176.0,
+                14.0,
+                WHITE,
+            );
             draw_text(
                 "PRESS FIRE WHEN THE MARKER IS IN THE GREEN",
                 24.0,
@@ -1834,9 +2072,27 @@ impl ScrollGame {
         set_camera(&camera);
 
         draw_text("VICTORY!", 104.0, 66.0, 32.0, GREEN);
-        draw_text("ALL FIFTEEN DREADNOUGHTS DESTROYED", 24.0, 104.0, 12.0, WHITE);
-        draw_text(&format!("FINAL SCORE: {}", self.score), 96.0, 134.0, 16.0, YELLOW);
-        draw_text("PRESS FIRE TO PLAY AGAIN", 76.0, 176.0, 12.0, Color::new(0.8, 0.8, 0.9, 1.0));
+        draw_text(
+            "ALL FIFTEEN DREADNOUGHTS DESTROYED",
+            24.0,
+            104.0,
+            12.0,
+            WHITE,
+        );
+        draw_text(
+            format!("FINAL SCORE: {}", self.score),
+            96.0,
+            134.0,
+            16.0,
+            YELLOW,
+        );
+        draw_text(
+            "PRESS FIRE TO PLAY AGAIN",
+            76.0,
+            176.0,
+            12.0,
+            Color::new(0.8, 0.8, 0.9, 1.0),
+        );
 
         set_default_camera();
     }
