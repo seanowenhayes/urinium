@@ -2,6 +2,9 @@
 name = "urinium"
 version = "0.1.0"
 edition = "2021"
+description = "A toilet-themed remake of the C64 shooter Uridium, for desktop and browser"
+license = "MIT"
+repository = "https://github.com/seanowenhayes/urinium"
 
 [dependencies]
 macroquad = { version = "0.4", default-features = false, features = ["log"] }

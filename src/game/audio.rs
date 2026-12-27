@@ -1,7 +1,6 @@
 //! Audio system - SID-style synthesis (3 voices: pulse, sawtooth, noise) + SFX
 //! Based on MOS 6581/8580 SID chip emulation
 
-use crate::game::rng::{Rng, RngState};
 use macroquad::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -589,10 +588,6 @@ impl AudioBuffer {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
     pub fn as_slice(&self) -> &[f32] {
         &self.samples
     }
@@ -766,29 +761,26 @@ impl AudioEngine {
     /// Generate audio samples (called from game loop)
     pub fn generate_samples(&mut self, dt: f32) {
         let samples_needed = (dt * SAMPLE_RATE as f32) as usize;
+        let sample_dt = 1.0 / SAMPLE_RATE as f32;
         let mut output = vec![0.0; samples_needed];
 
         // Tick music SID
         if self.music_playing {
             if let (Some(music), Ok(mut sid)) = (&mut self.music, self.sid.lock()) {
                 music.update(dt, &mut sid);
-                for i in 0..samples_needed {
-                    let sample_dt = 1.0 / SAMPLE_RATE as f32;
-                    output[i] += sid.tick(sample_dt);
+                for sample in &mut output {
+                    *sample += sid.tick(sample_dt);
                 }
             }
         } else if let Ok(mut sid) = self.sid.lock() {
-            for i in 0..samples_needed {
-                let sample_dt = 1.0 / SAMPLE_RATE as f32;
-                output[i] += sid.tick(sample_dt);
+            for sample in &mut output {
+                *sample += sid.tick(sample_dt);
             }
         }
 
         // Tick SFX SID
-        let sample_dt = 1.0 / SAMPLE_RATE as f32;
-        for i in 0..samples_needed {
-            let sfx_sample = self.sfx_sid.tick(sample_dt);
-            output[i] += sfx_sample * 0.6; // SFX at a clear level
+        for sample in &mut output {
+            *sample += self.sfx_sid.tick(sample_dt) * 0.6; // SFX at a clear level
         }
 
         // Update SFX queue
@@ -1621,229 +1613,6 @@ pub fn create_victory_music() -> MusicTrack {
 }
 
 // ========================================================================
-// PARTICLE EXPLOSIONS WITH COLOR CYCLING
-// ========================================================================
-
-/// Color cycling explosion particle
-#[derive(Debug, Clone)]
-pub struct ExplosionParticle {
-    pub pos: Vec2,
-    pub vel: Vec2,
-    pub lifetime: f32,
-    pub max_lifetime: f32,
-    pub size: f32,
-    pub color_cycle: f32, // 0-1 for palette cycling
-    pub particle_type: ExplosionType,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ExplosionType {
-    Small,   // Surface detail destroyed
-    Medium,  // Enemy killed
-    Large,   // Reactor pod / major
-    Massive, // Dreadnought explosion
-    Flush,   // Toilet theme special
-}
-
-impl ExplosionParticle {
-    pub fn new(pos: Vec2, etype: ExplosionType) -> Self {
-        let mut rng = RngState::new();
-        let (_count, speed_range, size_range, lifetime_range) = match etype {
-            ExplosionType::Small => (8, (30.0, 80.0), (2.0, 5.0), (0.3, 0.6)),
-            ExplosionType::Medium => (16, (50.0, 150.0), (3.0, 8.0), (0.5, 1.0)),
-            ExplosionType::Large => (32, (80.0, 250.0), (4.0, 12.0), (0.8, 1.5)),
-            ExplosionType::Massive => (64, (100.0, 400.0), (6.0, 20.0), (1.5, 3.0)),
-            ExplosionType::Flush => (48, (50.0, 200.0), (4.0, 10.0), (1.0, 2.0)),
-        };
-
-        // We'll create multiple particles from the spawn function
-        let angle = rng.gen_range(0.0..std::f32::consts::TAU);
-        let speed = rng.gen_range(speed_range.0..speed_range.1);
-        let lifetime = rng.gen_range(lifetime_range.0..lifetime_range.1);
-
-        Self {
-            pos,
-            vel: Vec2::new(angle.cos() * speed, angle.sin() * speed),
-            lifetime,
-            max_lifetime: lifetime,
-            size: rng.gen_range(size_range.0..size_range.1),
-            color_cycle: rng.gen_range(0.0..1.0),
-            particle_type: etype,
-        }
-    }
-
-    pub fn update(&mut self, dt: f32) -> bool {
-        self.pos += self.vel * dt;
-        self.vel *= 0.95; // Drag
-        self.vel.y += 50.0 * dt; // Gravity
-        self.lifetime -= dt;
-        self.color_cycle = (self.color_cycle + dt * 3.0) % 1.0; // Cycle 3x per second
-        self.lifetime > 0.0
-    }
-
-    pub fn draw(&self, shake_offset: Vec2) {
-        let alpha = (self.lifetime / self.max_lifetime).clamp(0.0, 1.0);
-        let size = self.size * alpha;
-
-        // Color cycling based on type
-        let color = match self.particle_type {
-            ExplosionType::Small => {
-                // Orange -> Yellow -> Red cycle
-                let h = (self.color_cycle * 60.0) % 60.0;
-                hsv_to_rgb(h, 1.0, 1.0)
-            }
-            ExplosionType::Medium => {
-                // Red -> Yellow -> White
-                let h = (self.color_cycle * 60.0) % 60.0;
-                let v = 0.5 + 0.5 * alpha;
-                hsv_to_rgb(h, 1.0, v)
-            }
-            ExplosionType::Large => {
-                // Full spectrum cycle
-                let h = self.color_cycle * 360.0;
-                hsv_to_rgb(h, 1.0, alpha)
-            }
-            ExplosionType::Massive => {
-                // Intense white-hot to color
-                let h = (self.color_cycle * 180.0) % 360.0;
-                let v = 0.5 + 0.5 * alpha;
-                hsv_to_rgb(h, 0.8, v)
-            }
-            ExplosionType::Flush => {
-                // Blue -> Cyan -> White (water flush)
-                let h = 180.0 + (self.color_cycle * 60.0) % 60.0;
-                hsv_to_rgb(h, 0.8, alpha)
-            }
-        };
-
-        let x = self.pos.x + shake_offset.x;
-        let y = self.pos.y + shake_offset.y;
-        draw_circle(x, y, size, color);
-
-        // Add sparkle
-        if alpha > 0.5 {
-            draw_circle(x, y, size * 0.4, Color::new(1.0, 1.0, 1.0, alpha * 0.5));
-        }
-    }
-}
-
-/// Spawn explosion particles
-pub fn spawn_explosion(pos: Vec2, etype: ExplosionType) -> Vec<ExplosionParticle> {
-    let mut particles = Vec::new();
-    let count = match etype {
-        ExplosionType::Small => 8,
-        ExplosionType::Medium => 16,
-        ExplosionType::Large => 32,
-        ExplosionType::Massive => 64,
-        ExplosionType::Flush => 48,
-    };
-    for _ in 0..count {
-        particles.push(ExplosionParticle::new(pos, etype));
-    }
-    particles
-}
-
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color {
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-
-    let (r, g, b) = if h < 60.0 {
-        (c, x, 0.0)
-    } else if h < 120.0 {
-        (x, c, 0.0)
-    } else if h < 180.0 {
-        (0.0, c, x)
-    } else if h < 240.0 {
-        (0.0, x, c)
-    } else if h < 300.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
-    };
-
-    Color::new(r + m, g + m, b + m, 1.0)
-}
-
-// ========================================================================
-// SCREEN FLASH / SHAKE EFFECTS
-// ========================================================================
-
-#[derive(Debug, Clone)]
-pub struct ScreenEffects {
-    pub flash_intensity: f32,
-    pub flash_color: Color,
-    pub flash_duration: f32,
-    pub shake_intensity: f32,
-    pub shake_duration: f32,
-}
-
-impl Default for ScreenEffects {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScreenEffects {
-    pub fn new() -> Self {
-        Self {
-            flash_intensity: 0.0,
-            flash_color: WHITE,
-            flash_duration: 0.0,
-            shake_intensity: 0.0,
-            shake_duration: 0.0,
-        }
-    }
-
-    pub fn update(&mut self, dt: f32) {
-        if self.flash_duration > 0.0 {
-            self.flash_duration -= dt;
-            self.flash_intensity = (self.flash_duration / 0.15).clamp(0.0, 1.0);
-        }
-
-        if self.shake_duration > 0.0 {
-            self.shake_duration -= dt;
-            self.shake_intensity *= 0.9;
-        }
-    }
-
-    pub fn flash(&mut self, color: Color, duration: f32) {
-        self.flash_intensity = 1.0;
-        self.flash_color = color;
-        self.flash_duration = duration;
-    }
-
-    pub fn shake(&mut self, intensity: f32, duration: f32) {
-        self.shake_intensity = intensity.max(self.shake_intensity);
-        self.shake_duration = duration.max(self.shake_duration);
-    }
-
-    pub fn get_shake_offset(&self) -> Vec2 {
-        if self.shake_intensity > 0.0 {
-            let mut rng = RngState::new();
-            Vec2::new(
-                (rng.gen_range(-1.0..1.0)) * self.shake_intensity,
-                (rng.gen_range(-1.0..1.0)) * self.shake_intensity,
-            )
-        } else {
-            Vec2::ZERO
-        }
-    }
-
-    pub fn draw_flash(&self) {
-        if self.flash_intensity > 0.0 {
-            let color = Color::new(
-                self.flash_color.r,
-                self.flash_color.g,
-                self.flash_color.b,
-                self.flash_intensity * 0.6,
-            );
-            draw_rectangle(0.0, 0.0, 320.0, 200.0, color);
-        }
-    }
-}
-
-// ========================================================================
 // MUSIC PHASES
 // ========================================================================
 
@@ -1899,5 +1668,30 @@ pub fn set_music_phase(engine: &mut AudioEngine, phase: MusicPhase) {
 
     if LAST_PHASE.swap(code, Ordering::Relaxed) != code {
         init_audio_for_phase(engine, phase);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_phase_has_audible_music() {
+        use MusicPhase::*;
+        for phase in [
+            Ready, Approach, Surface, Reactor, Escape, Bonus, GameOver, Victory,
+        ] {
+            let mut engine = AudioEngine::new();
+            init_audio_for_phase(&mut engine, phase);
+            let mut peak = 0.0f32;
+            for _ in 0..120 {
+                engine.generate_samples(1.0 / 60.0);
+                for sample in engine.get_buffer() {
+                    assert!(sample.is_finite());
+                    peak = peak.max(sample.abs());
+                }
+            }
+            assert!(peak > 0.01, "{phase:?} is silent");
+        }
     }
 }

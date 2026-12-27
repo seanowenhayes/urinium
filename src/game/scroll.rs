@@ -12,10 +12,11 @@
 //! * Fighters attack in waves, elite fighters hunt you down, and flashing drone
 //!   ports release **indestructible** homing drones you must outfly.
 //!
-//! Phase 2 adds the combat layer; the landing sequence and the fifteen levels
-//! come later.
+//! Once every surface target is gone the Manta can land, pull fuel rods against the
+//! clock and escape to the next of fifteen dreadnoughts.
 
 use macroquad::prelude::*;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::game::audio::{set_music_phase, AudioEngine, MusicPhase, SfxType};
@@ -53,6 +54,7 @@ const MANTA_HALF_H: f32 = 5.0;
 const MANTA_EDGE_HALF_W: f32 = 8.0;
 const MANTA_EDGE_HALF_H: f32 = 1.5;
 
+const START_LIVES: u32 = 3;
 const EXTRA_LIFE_INTERVAL: u32 = 10_000;
 
 // ---------------------------------------------------------------------------
@@ -99,6 +101,37 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         a.b + (b.b - a.b) * t,
         a.a + (b.a - a.a) * t,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+/// What the player is doing, read once per frame.
+#[derive(Default)]
+struct Input {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    fire: bool,
+    roll: bool,
+    /// Keys that went down and have not been acted on yet. They are kept until a simulation
+    /// step runs, because on a fast display some frames have none.
+    pressed: HashSet<KeyCode>,
+}
+
+impl Input {
+    fn read(&mut self) {
+        let down = |keys: [KeyCode; 2]| keys.into_iter().any(is_key_down);
+        self.up = down([KeyCode::Up, KeyCode::W]);
+        self.down = down([KeyCode::Down, KeyCode::S]);
+        self.left = down([KeyCode::Left, KeyCode::A]);
+        self.right = down([KeyCode::Right, KeyCode::D]);
+        self.fire = down([KeyCode::Space, KeyCode::LeftControl]);
+        self.roll = down([KeyCode::LeftShift, KeyCode::RightShift]);
+        self.pressed.extend(get_keys_pressed());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +439,7 @@ impl Manta {
             backward_roll: 0.0,
             invuln: 0.0,
             fire_cd: 0.0,
-            lives: 3,
+            lives: START_LIVES,
             engine: 0.0,
         }
     }
@@ -462,13 +495,13 @@ fn build_level(index: usize) -> Level {
             x: 1150.0,
             y: HULL_TOP,
             w: 16.0,
-            h: 66.0,
+            h: 66.5,
         },
         Wall {
             x: 1150.0,
-            y: 102.0,
+            y: 101.5,
             w: 16.0,
-            h: 72.0,
+            h: 72.5,
         },
         // Long corridor.
         Wall {
@@ -638,6 +671,8 @@ pub struct ScrollGame {
     bursts: Vec<Burst>,
     stars: Vec<Star>,
     audio: Audio,
+    input: Input,
+    rng: RngState,
     camera_x: f32,
     acc: f32,
     last: f64,
@@ -653,8 +688,18 @@ pub struct ScrollGame {
     drone_timer: f32,
 }
 
+impl Default for ScrollGame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ScrollGame {
-    pub async fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_audio(Audio::new(), get_time())
+    }
+
+    fn with_audio(audio: Audio, now: f64) -> Self {
         let level = build_level(0);
         let mut rng = RngState::seed_from_u64(0xC0FFEE);
         let mut stars = Vec::with_capacity(90);
@@ -682,10 +727,12 @@ impl ScrollGame {
             drones: Vec::new(),
             bursts: Vec::new(),
             stars,
-            audio: Audio::new(),
+            audio,
+            input: Input::default(),
+            rng: RngState::seed_from_u64((now * 1_000_000.0) as u64),
             camera_x: 0.0,
             acc: 0.0,
-            last: get_time(),
+            last: now,
             score: 0,
             hi: 0,
             shake: 0.0,
@@ -704,16 +751,21 @@ impl ScrollGame {
 
     pub async fn run(&mut self) {
         loop {
-            let now = get_time();
-            let frame = ((now - self.last) as f32).min(MAX_FRAME_TIME);
-            self.last = now;
-            self.acc += frame;
-            while self.acc >= FIXED_DT {
-                self.fixed_update(FIXED_DT);
-                self.acc -= FIXED_DT;
-            }
+            self.input.read();
+            self.advance(get_time());
             self.render();
             next_frame().await;
+        }
+    }
+
+    /// Run as many fixed steps as fit in the time since the last frame, possibly none.
+    fn advance(&mut self, now: f64) {
+        let frame = ((now - self.last) as f32).min(MAX_FRAME_TIME);
+        self.last = now;
+        self.acc += frame;
+        while self.acc >= FIXED_DT {
+            self.fixed_update(FIXED_DT);
+            self.acc -= FIXED_DT;
         }
     }
 
@@ -769,19 +821,11 @@ impl ScrollGame {
         self.audio.sfx(SfxType::ExplosionMedium);
 
         if self.manta.lives == 0 {
+            // The final score stays on screen until the next launch.
+            self.start_level(0);
+            self.manta.lives = START_LIVES;
             self.started = false;
             self.msg = Some(("GAME OVER - PRESS FIRE".to_string(), f32::INFINITY));
-            self.manta = Manta::new(40.0, (HULL_TOP + HULL_BOTTOM) * 0.5);
-            self.projectiles.clear();
-            self.enemy_shots.clear();
-            self.enemies.clear();
-            self.drones.clear();
-            self.bursts.clear();
-            self.time = 0.0;
-            self.wave_timer = 4.0;
-            self.elite_timer = 14.0;
-            self.drone_timer = 3.0;
-            self.spawn_parked();
         }
     }
 
@@ -793,14 +837,21 @@ impl ScrollGame {
         self.time += dt;
 
         // ---- input ----
-        let up = is_key_down(KeyCode::Up) || is_key_down(KeyCode::W);
-        let down = is_key_down(KeyCode::Down) || is_key_down(KeyCode::S);
-        let left = is_key_down(KeyCode::Left) || is_key_down(KeyCode::A);
-        let right = is_key_down(KeyCode::Right) || is_key_down(KeyCode::D);
-        let fire = is_key_down(KeyCode::Space) || is_key_down(KeyCode::LeftControl);
-        let fire_pressed = is_key_pressed(KeyCode::Space) || is_key_pressed(KeyCode::LeftControl);
+        let Input {
+            up,
+            down,
+            left,
+            right,
+            fire,
+            roll,
+            ..
+        } = self.input;
+        // Taking the presses means each one counts once, however many steps this frame has.
+        let pressed = std::mem::take(&mut self.input.pressed);
+        let fire_pressed =
+            pressed.contains(&KeyCode::Space) || pressed.contains(&KeyCode::LeftControl);
 
-        if is_key_pressed(KeyCode::F1) {
+        if pressed.contains(&KeyCode::F1) {
             self.debug = !self.debug;
         }
 
@@ -808,6 +859,7 @@ impl ScrollGame {
         if !self.started {
             if fire_pressed {
                 self.started = true;
+                self.score = 0;
                 self.msg = None;
                 self.time = 0.0;
             }
@@ -831,27 +883,27 @@ impl ScrollGame {
 
         // Debug skips (enabled with F1).
         if self.debug {
-            if is_key_pressed(KeyCode::T) {
+            if pressed.contains(&KeyCode::T) {
                 for t in self.level.targets.iter_mut() {
                     t.destroyed = true;
                     t.health = 0;
                 }
             }
-            if is_key_pressed(KeyCode::I) {
+            if pressed.contains(&KeyCode::I) {
                 self.enter_interior();
                 return;
             }
-            if is_key_pressed(KeyCode::O) {
+            if pressed.contains(&KeyCode::O) {
                 self.enter_escape();
                 return;
             }
-            if is_key_pressed(KeyCode::L) {
+            if pressed.contains(&KeyCode::L) {
                 let r = self.level.runway;
                 self.manta.x = r.0 + 10.0;
                 self.manta.y = r.1 + r.3 * 0.5;
                 self.update_camera();
             }
-            if is_key_pressed(KeyCode::N) {
+            if pressed.contains(&KeyCode::N) {
                 if let Some(&(nx, ny)) = self.level.narrow.first() {
                     self.manta.x = nx - 130.0;
                     self.manta.y = ny;
@@ -859,12 +911,12 @@ impl ScrollGame {
                     self.update_camera();
                 }
             }
-            if is_key_pressed(KeyCode::K) {
+            if pressed.contains(&KeyCode::K) {
                 self.enemies.clear();
                 self.drones.clear();
                 self.enemy_shots.clear();
             }
-            if is_key_pressed(KeyCode::V) {
+            if pressed.contains(&KeyCode::V) {
                 self.mode = Mode::Victory;
                 return;
             }
@@ -910,8 +962,7 @@ impl ScrollGame {
 
         // ---- 90 degree roll (edge-on) ----
         // Hold Shift to go edge-on, or Fire + Up/Down (the original combo).
-        let roll_key = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
-        self.manta.edge_on = roll_key || (fire && (up || down));
+        self.manta.edge_on = roll || (fire && (up || down));
 
         // ---- throttle ----
         let input_dir = (right as i32 - left as i32) as f32;
@@ -1350,7 +1401,7 @@ impl ScrollGame {
     fn restart_game(&mut self) {
         self.score = 0;
         self.start_level(0);
-        self.manta.lives = 3;
+        self.manta.lives = START_LIVES;
         self.started = false;
         self.msg = Some(("PRESS FIRE TO LAUNCH".to_string(), f32::INFINITY));
     }
@@ -1394,8 +1445,7 @@ impl ScrollGame {
                     it.rods += 1;
                     it.zone_half = (it.zone_half * 0.88).max(0.045);
                     it.speed = (it.speed * 1.08).min(2.6);
-                    let mut rng = RngState::new();
-                    it.zone = rng.gen_range(0.15f32..0.85f32);
+                    it.zone = self.rng.gen_range(0.15f32..0.85f32);
                     it.flash = 0.22;
                     it.flash_ok = true;
                     sfx = Some(SfxType::PickupFuel);
@@ -1437,12 +1487,11 @@ impl ScrollGame {
         self.escape_burst_timer -= dt;
         if self.escape_burst_timer <= 0.0 {
             self.escape_burst_timer = 0.12;
-            let mut rng = RngState::new();
-            let x = self.camera_x + rng.gen_range(0.0f32..SCREEN_W);
-            let y = HULL_TOP + rng.gen_range(0.0f32..(HULL_BOTTOM - HULL_TOP));
-            let big = rng.gen_range(0.0f32..1.0) < 0.3;
+            let x = self.camera_x + self.rng.gen_range(0.0f32..SCREEN_W);
+            let y = HULL_TOP + self.rng.gen_range(0.0f32..(HULL_BOTTOM - HULL_TOP));
+            let big = self.rng.gen_range(0.0f32..1.0) < 0.3;
             self.burst(x, y, big);
-            if rng.gen_range(0.0f32..1.0) < 0.25 {
+            if self.rng.gen_range(0.0f32..1.0) < 0.25 {
                 self.audio.sfx(SfxType::ExplosionSmall);
             }
         }
@@ -2095,5 +2144,120 @@ impl ScrollGame {
         );
 
         set_default_camera();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A game that runs without a window or a sound device.
+    fn game() -> ScrollGame {
+        let audio = Audio {
+            engine: Arc::new(Mutex::new(AudioEngine::new())),
+            output: None,
+        };
+        ScrollGame::with_audio(audio, 0.0)
+    }
+
+    fn launched() -> ScrollGame {
+        let mut game = game();
+        game.input.pressed.insert(KeyCode::Space);
+        game.fixed_update(FIXED_DT);
+        assert!(game.started);
+        game
+    }
+
+    fn step(game: &mut ScrollGame, seconds: f32) {
+        for _ in 0..(seconds / FIXED_DT) as usize {
+            game.fixed_update(FIXED_DT);
+        }
+    }
+
+    #[test]
+    fn a_press_is_kept_through_frames_with_no_simulation_step() {
+        let mut game = game();
+        game.input.pressed.insert(KeyCode::Space);
+        game.advance(0.004); // a 240 Hz frame, shorter than one step
+        assert!(!game.started);
+        game.advance(0.020);
+        assert!(game.started, "the press was lost");
+    }
+
+    #[test]
+    fn a_press_counts_once_in_a_slow_frame() {
+        let mut game = launched();
+        game.enter_interior();
+        let interior = game.interior.as_mut().unwrap();
+        (interior.zone, interior.zone_half) = (0.5, 1.0); // anywhere is a hit
+        game.input.pressed.insert(KeyCode::Space);
+        game.advance(0.09); // five steps
+        assert_eq!(game.interior.unwrap().rods, 1);
+    }
+
+    #[test]
+    fn game_over_starts_again_from_scratch() {
+        let mut game = launched();
+        game.start_level(3);
+        game.level.targets[0].destroyed = true;
+        game.add_score(500);
+        for _ in 0..START_LIVES {
+            game.manta.invuln = 0.0;
+            game.damage_player();
+        }
+        assert!(!game.started);
+        assert_eq!(game.score, 500, "the final score is still shown");
+
+        game.input.pressed.insert(KeyCode::Space);
+        game.fixed_update(FIXED_DT);
+        assert_eq!((game.score, game.hi), (0, 500));
+        assert_eq!(game.level_index, 0);
+        assert_eq!(game.manta.lives, START_LIVES);
+        assert_eq!(game.targets_left(), game.level.targets.len());
+    }
+
+    #[test]
+    fn clearing_the_hull_and_landing_leads_to_the_next_dreadnought() {
+        let mut game = launched();
+        for target in &mut game.level.targets {
+            target.destroyed = true;
+        }
+        let (x, y, _, h) = game.level.runway;
+        (game.manta.x, game.manta.y) = (x + 10.0, y + h / 2.0);
+        game.manta.invuln = 5.0;
+        step(&mut game, 1.0);
+        assert!(game.mode == Mode::Interior);
+        step(&mut game, 15.5);
+        assert!(game.mode == Mode::Escape);
+        step(&mut game, 4.0);
+        assert!(game.mode == Mode::Surface);
+        assert_eq!(game.level_index, 1);
+    }
+
+    #[test]
+    fn narrow_gaps_fit_only_an_edge_on_manta() {
+        let level = build_level(0);
+        for (x, y) in level.narrow {
+            let mut manta = Manta::new(x + 8.0, y);
+            let blocked = |m: &Manta| {
+                level
+                    .walls
+                    .iter()
+                    .any(|w| rects_overlap(m.hitbox(), w.rect()))
+            };
+            assert!(blocked(&manta));
+            manta.edge_on = true;
+            assert!(!blocked(&manta));
+        }
+    }
+
+    #[test]
+    fn every_target_can_be_reached() {
+        let level = build_level(0);
+        for target in &level.targets {
+            let inside = |w: &Wall| point_in_rect(target.x, target.y, w.rect());
+            assert!(!level.walls.iter().any(inside));
+            assert!(target.y > HULL_TOP && target.y < HULL_BOTTOM);
+        }
     }
 }

@@ -27,6 +27,6 @@ async fn main() {
         tracing::info!("Starting Urinium...");
     }
 
-    let mut game = ScrollGame::new().await;
+    let mut game = ScrollGame::new();
     game.run().await;
 }

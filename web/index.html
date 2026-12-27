@@ -4,6 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Urinium - Uridium Remake</title>
+    <meta name="description" content="A toilet-themed remake of the 1986 C64 shooter Uridium, written in Rust. Play it in the browser.">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚽</text></svg>">
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         html, body {
@@ -48,6 +50,11 @@
         @keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
         h1 { font-size: 24px; margin-bottom: 10px; text-shadow: 0 0 10px #0f0; }
         .error { color: #f44; padding: 20px; }
+        #needs-keyboard { display: none; color: #ffd23f; }
+        @media (hover: none) and (pointer: coarse) {
+            #needs-keyboard { display: block; }
+        }
+        .controls a { color: #aaa; }
         .controls {
             flex: 0 0 auto;
             padding: 4px 8px 6px;
@@ -72,7 +79,9 @@
         <p><kbd>←</kbd><kbd>→</kbd> Throttle | <kbd>↑</kbd><kbd>↓</kbd> Altitude |
            <kbd>Space</kbd> Fire |
            <b style="color:#ffd23f">Hold <kbd>Shift</kbd> to Roll Edge-On — fits narrow gaps</b> |
-           hold <kbd>←</kbd>/<kbd>→</kbd> against travel to Backward Roll</p>
+           hold <kbd>←</kbd>/<kbd>→</kbd> against travel to Backward Roll |
+           <a href="https://github.com/seanowenhayes/urinium">Source</a></p>
+        <p id="needs-keyboard">You need a keyboard to play this one. Try it on a computer.</p>
     </div>
 
     <!-- Standard macroquad/miniquad web loader. -->

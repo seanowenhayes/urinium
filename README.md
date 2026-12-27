@@ -7,32 +7,31 @@ browser (WASM).
 > "Urinium" is a urine/toilet pun on *Uridium*. The mechanics aim to be faithful
 > to the original; the flavour is entirely bathroom.
 
-## Status
+**[Play it in your browser](https://seanowenhayes.github.io/urinium/)** (needs a keyboard)
 
-The gameplay core is being rebuilt to match the original's structure.
+![Flying over the first dreadnought, the Porcelain Throne](docs/gameplay.png)
 
-**Done — Phase 1: scrolling gameplay core**
-- Horizontally scrolling dreadnought hull with a following camera.
-- Authentic controls (see below): altitude + throttle, backward roll, 90° roll.
-- Walls, collisions, lives, crash knockback, game over/reset, ready state.
-- Destroyable toilet-themed surface fittings with health and scoring.
-- Drone ports and a landing runway (visual scaffolding).
-- SID-style synth engine (`src/game/audio.rs`), ready to wire in.
+## The game
 
-**Done — Phase 2: combat layer**
-- Fighter waves, elite hunters and parked fighters that shoot back
-- Indestructible homing drones released by defence ports
-- Score, extra Manta every 10,000 points, explosion bursts and screen shake
-- SID-style synth streamed through CPAL on desktop and Web Audio in the browser
+- Fly over a long dreadnought, dodge its walls and destroy every fitting on the surface.
+- Fighters attack in waves, elite hunters follow you, and defence ports release homing drones
+  you can only outfly.
+- Roll edge-on to slip through narrow slits.
+- When the surface is clear, land on the runway, pull fuel rods against the clock and escape
+  before it blows up.
+- There are fifteen dreadnoughts. For now they share one layout and differ in colours and
+  name; more layouts are the next step.
 
-**Done — Phase 3: the landing sequence**
-- Destroy all surface targets to trigger **"LAND NOW!"**, then touch down on the runway
-- Interior **fuel-element chamber**: pull fuel rods by timing the fire button against a countdown
-- **Escape** overflight as the dreadnought self-destructs
-- Fifteen themed dreadnoughts with level progression and a victory screen
+## How it works
 
-**Next**
-- Phase 4: longer, more varied level layouts and difficulty tuning.
+- **No asset files.** Everything is drawn from shapes, and all music and sound effects come
+  from a small synth in `src/game/audio.rs`, modelled on the C64's SID chip.
+- **Fixed 60 Hz simulation**, separate from the display rate, so the game plays the same on any
+  screen. Key presses are kept until a simulation step uses them.
+- **One codebase for desktop and web.** The synth plays through CPAL on desktop and Web Audio
+  in the browser. The web build is a plain WebAssembly file of under 500 KB, with no
+  `wasm-bindgen`.
+- **Tests run the game without a window**, from launch through landing to the next level.
 
 ### Debug keys
 
@@ -62,7 +61,7 @@ Enable with `F1`, then:
 
 ## Build & run
 
-**Desktop**
+**Desktop** (on Linux, install `libasound2-dev` first)
 ```sh
 cargo run
 ```
@@ -95,3 +94,13 @@ web/
   mq_js_bundle.js      vendored macroquad/miniquad web loader
 build_web.sh           web build script
 ```
+
+Run the tests with `cargo test`. Every push to `main` is tested and published to GitHub Pages.
+
+## Credits and licence
+
+A fan project, not affiliated with or endorsed by the makers of *Uridium*. It uses none of the
+original's code, graphics or music.
+
+The code is [MIT](LICENSE) licensed. `web/mq_js_bundle.js` comes from
+[macroquad](https://github.com/not-fl3/macroquad) (MIT or Apache-2.0).

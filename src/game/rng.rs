@@ -9,9 +9,6 @@
 //! implemented with a fast xorshift64* generator.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A seedable pseudo-random number generator.
 #[derive(Debug, Clone)]
@@ -20,13 +17,6 @@ pub struct RngState {
 }
 
 impl RngState {
-    /// Create a new generator seeded from the current time and a counter.
-    pub fn new() -> Self {
-        let time = (macroquad::time::get_time() * 1_000_000.0) as u64;
-        let counter = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
-        Self::seed_from_u64(time ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-    }
-
     /// Create a generator from a fixed seed (deterministic).
     pub fn seed_from_u64(seed: u64) -> Self {
         // Any non-zero state works for xorshift64*; scramble the seed first.
@@ -60,12 +50,6 @@ impl RngState {
         } else {
             self.next_u64() % span
         }
-    }
-}
-
-impl Default for RngState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -110,5 +94,21 @@ impl SampleRange<usize> for Range<usize> {
     fn sample(self, rng: &mut RngState) -> usize {
         let span = self.end.saturating_sub(self.start) as u64;
         self.start + rng.next_below(span) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_seed_gives_the_same_values_within_range() {
+        let mut a = RngState::seed_from_u64(7);
+        let mut b = RngState::seed_from_u64(7);
+        for _ in 0..1000 {
+            let value = a.gen_range(-3i32..4);
+            assert_eq!(value, b.gen_range(-3i32..4));
+            assert!((-3..4).contains(&value));
+        }
     }
 }
