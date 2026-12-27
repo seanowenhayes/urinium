@@ -354,6 +354,7 @@ struct Burst {
 // --- audio -----------------------------------------------------------------
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
 extern "C" {
     /// Provided by `web/index.html`: push generated mono samples to Web Audio.
     fn js_audio_push(ptr: *const f32, len: usize);
