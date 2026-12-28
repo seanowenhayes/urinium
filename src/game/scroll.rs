@@ -19,6 +19,7 @@ use macroquad::prelude::*;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use crate::game::art::{self, Pen};
 use crate::game::audio::{set_music_phase, AudioEngine, MusicPhase, SfxType};
 use crate::game::rng::{Rng, RngState};
 use crate::game::theme;
@@ -61,14 +62,21 @@ const EXTRA_LIFE_INTERVAL: u32 = 10_000;
 // Palette
 // ---------------------------------------------------------------------------
 
-const PORCELAIN_DARK: Color = Color::new(0.68, 0.69, 0.74, 1.0);
-const WALL_FILL: Color = Color::new(0.58, 0.59, 0.64, 1.0);
-const WALL_EDGE: Color = Color::new(0.36, 0.37, 0.42, 1.0);
 const GOLD: Color = Color::new(1.0, 0.84, 0.15, 1.0);
-const RUNWAY: Color = Color::new(0.30, 0.32, 0.38, 1.0);
 
-// Shots get a dark outline so they read against light hulls too.
-const SHOT_OUTLINE: Color = Color::new(0.03, 0.03, 0.08, 0.95);
+// How the hull is shaped. Only for show: the Manta can fly over the corners.
+const STERN_LENGTH: f32 = 30.0;
+const STERN_TAPER: f32 = 24.0;
+const BOW_LENGTH: f32 = 110.0;
+const BOW_TAPER: f32 = 44.0;
+const HULL_DEPTH: f32 = 6.0;
+const PANEL_W: f32 = 24.0;
+
+/// How far a sprite can reach from its centre, shadow included.
+const SPRITE_MARGIN: f32 = 20.0;
+
+// Shots and messages get a dark outline so they read against light hulls too.
+const OUTLINE: Color = Color::new(0.03, 0.03, 0.08, 0.95);
 const PLAYER_SHOT: Color = Color::new(0.65, 1.0, 1.0, 1.0);
 const ENEMY_SHOT: Color = Color::new(1.0, 0.45, 0.1, 1.0);
 
@@ -92,6 +100,27 @@ fn circle_hits_rect(cx: f32, cy: f32, cr: f32, r: Rect2) -> bool {
     let dx = cx - nx;
     let dy = cy - ny;
     dx * dx + dy * dy <= cr * cr
+}
+
+/// Whether something at screen position `x` that reaches `reach` to each side can be seen.
+fn on_screen(x: f32, reach: f32) -> bool {
+    (-reach..=SCREEN_W + reach).contains(&x)
+}
+
+/// Text that reads on any hull colour. Large text gets a dark edge; small text, which an edge
+/// would clog, gets a dark strip behind it.
+fn draw_text_on_hull(text: &str, x: f32, y: f32, size: f32, color: Color) {
+    if size < 14.0 {
+        let width = measure_text(text, None, size as u16, 1.0).width;
+        draw_rectangle(x - 4.0, y - size * 0.8, width + 8.0, size * 1.15, OUTLINE);
+    } else {
+        for dx in [-0.8, 0.0, 0.8] {
+            for dy in [-0.8, 0.0, 0.8] {
+                draw_text(text, x + dx, y + dy, size, OUTLINE);
+            }
+        }
+    }
+    draw_text(text, x, y, size, color);
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -1610,26 +1639,18 @@ impl ScrollGame {
             self.draw_drone(d, ox, oy);
         }
         for p in &self.projectiles {
-            let (x, y) = (p.x - ox, p.y - oy);
-            draw_rectangle(x - 4.0, y - 2.0, 8.0, 4.0, SHOT_OUTLINE);
+            let (x, y) = (p.x - ox, p.y + oy);
+            draw_rectangle(x - 4.0, y - 2.0, 8.0, 4.0, OUTLINE);
             draw_rectangle(x - 3.0, y - 1.0, 6.0, 2.0, PLAYER_SHOT);
         }
         for p in &self.enemy_shots {
-            let (x, y) = (p.x - ox, p.y - oy);
-            draw_circle(x, y, 3.4, SHOT_OUTLINE);
+            let (x, y) = (p.x - ox, p.y + oy);
+            draw_circle(x, y, 3.4, OUTLINE);
             draw_circle(x, y, 2.0, ENEMY_SHOT);
         }
         for b in &self.bursts {
             let t = 1.0 - b.life / b.max;
-            let r = t * if b.big { 16.0 } else { 9.0 };
-            let a = 1.0 - t;
-            draw_circle_lines(
-                b.x - ox,
-                b.y - oy,
-                r,
-                2.0,
-                Color::new(1.0, 0.8 * a + 0.2, 0.1, a),
-            );
+            art::explosion(b.x - ox, b.y + oy, if b.big { 18.0 } else { 11.0 }, t);
         }
         self.draw_manta(ox, oy);
 
@@ -1637,291 +1658,189 @@ impl ScrollGame {
         set_default_camera();
     }
 
+    /// Half the hull's height at a point along it: full amidships, narrower at each end.
+    fn hull_half(&self, x: f32) -> f32 {
+        let full = (HULL_BOTTOM - HULL_TOP) * 0.5;
+        let stern = 1.0 - (x / STERN_LENGTH).clamp(0.0, 1.0);
+        let bow = ((x - (self.level.length - BOW_LENGTH)) / BOW_LENGTH).clamp(0.0, 1.0);
+        full - stern * STERN_TAPER - bow * BOW_TAPER
+    }
+
     fn draw_hull(&self, ox: f32, oy: f32) {
         let l = &self.level;
-        draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, HULL_BOTTOM - HULL_TOP, l.hull);
+        let mid = (HULL_TOP + HULL_BOTTOM) * 0.5 + oy;
+        let light = mix(l.hull, WHITE, 0.35);
+        let side = mix(l.hull_dark, BLACK, 0.5);
+        let outline = [0.0, STERN_LENGTH, l.length - BOW_LENGTH, l.length];
 
-        let start = (ox / 24.0).floor() as i32 * 24;
-        let mut sx = start as f32;
-        while sx - ox < SCREEN_W + 24.0 {
-            draw_rectangle(sx - ox, HULL_TOP + oy, 1.0, HULL_BOTTOM - HULL_TOP, l.seam);
-            sx += 24.0;
+        // The ship's side, showing below the deck, then the deck itself.
+        for (drop, color) in [(HULL_DEPTH, side), (0.0, l.hull)] {
+            for ends in outline.windows(2) {
+                let (a, b) = (ends[0], ends[1]);
+                let (ha, hb) = (self.hull_half(a), self.hull_half(b));
+                let y = mid + drop;
+                let [tl, bl] = [-ha, ha].map(|h| vec2(a - ox, y + h));
+                let [tr, br] = [-hb, hb].map(|h| vec2(b - ox, y + h));
+                draw_triangle(tl, tr, br, color);
+                draw_triangle(tl, br, bl, color);
+            }
         }
-        draw_rectangle(0.0, HULL_TOP + 3.0 + oy, SCREEN_W, 1.0, l.hull_dark);
-        draw_rectangle(0.0, HULL_BOTTOM - 4.0 + oy, SCREEN_W, 1.0, l.hull_dark);
-        draw_rectangle(0.0, HULL_TOP + oy, SCREEN_W, 2.0, l.accent);
-        draw_rectangle(0.0, HULL_BOTTOM - 2.0 + oy, SCREEN_W, 2.0, l.accent);
+
+        // Plating: some panels a little darker, with rivets where the seams meet.
+        let tint = mix(l.hull, l.hull_dark, 0.22);
+        let first = (ox / PANEL_W).floor().max(0.0) as i32;
+        let last = ((ox + SCREEN_W).min(l.length - 1.0) / PANEL_W).floor() as i32;
+        let rows = 4;
+        let row_h = (HULL_BOTTOM - HULL_TOP) / rows as f32;
+        for col in first..=last {
+            let wx = col as f32 * PANEL_W;
+            let x = wx - ox;
+            let half = self.hull_half(wx);
+            let whole = half.min(self.hull_half(wx + PANEL_W));
+            for row in 0..rows {
+                let top = row as f32 * row_h - row_h * rows as f32 * 0.5;
+                if top < -whole || top + row_h > whole {
+                    continue;
+                }
+                if (col * 7 + row * 5 + col * row * 3) % 4 == 0 {
+                    draw_rectangle(x, mid + top, PANEL_W, row_h, tint);
+                }
+            }
+            draw_rectangle(x, mid - half, 1.0, half * 2.0, l.seam);
+            draw_rectangle(x + 1.0, mid - half, 0.6, half * 2.0, light);
+            for row in 1..rows {
+                let y = mid + row as f32 * row_h - row_h * rows as f32 * 0.5;
+                if (y - mid).abs() + 2.0 > whole {
+                    continue;
+                }
+                draw_rectangle(x, y, PANEL_W, 0.8, l.seam);
+                draw_rectangle(x + 3.0, y - 3.0, 1.2, 1.2, l.seam);
+                draw_rectangle(x + PANEL_W - 4.0, y - 3.0, 1.2, 1.2, l.seam);
+            }
+        }
+
+        // Plumbing along both edges of the deck.
+        let pipe = mix(l.hull, l.hull_dark, 0.7);
+        let (from, to) = (STERN_LENGTH + 10.0, l.length - BOW_LENGTH - 10.0);
+        for y in [HULL_TOP + 8.0 + oy, HULL_BOTTOM - 12.0 + oy] {
+            draw_rectangle(from - ox, y + 3.5, to - from, 1.5, l.seam);
+            draw_rectangle(from - ox, y, to - from, 3.5, pipe);
+            draw_rectangle(from - ox, y + 0.7, to - from, 0.9, light);
+            let mut joint = from;
+            while joint < to {
+                draw_rectangle(joint - ox, y - 1.0, 4.0, 5.5, l.hull_dark);
+                draw_rectangle(joint - ox, y - 0.2, 4.0, 1.0, light);
+                joint += PANEL_W * 2.0;
+            }
+        }
+
+        // Trim round the edge.
+        for ends in outline.windows(2) {
+            let (a, b) = (ends[0], ends[1]);
+            for edge in [-1.0, 1.0] {
+                let ya = mid + edge * (self.hull_half(a) - 1.0);
+                let yb = mid + edge * (self.hull_half(b) - 1.0);
+                let inset = edge * 2.5;
+                draw_line(a - ox, ya - inset, b - ox, yb - inset, 1.0, l.hull_dark);
+                draw_line(a - ox, ya, b - ox, yb, 2.0, l.accent);
+            }
+        }
+        for x in [1.0, l.length - 1.0] {
+            let half = self.hull_half(x);
+            draw_line(x - ox, mid - half, x - ox, mid + half, 2.0, l.accent);
+        }
     }
 
     fn draw_runway(&self, ox: f32, oy: f32) {
-        let r = self.level.runway;
-        let x = r.0 - ox;
-        let y = r.1 + oy;
-        if x > SCREEN_W || x + r.2 < 0.0 {
-            return;
-        }
-        draw_rectangle(x, y, r.2, r.3, RUNWAY);
-        draw_rectangle_lines(x, y, r.2, r.3, 1.5, self.level.accent);
-        let mut cx = x + 6.0;
-        while cx < x + r.2 - 6.0 {
-            draw_rectangle(
-                cx,
-                y + r.3 * 0.5 - 1.0,
-                8.0,
-                2.0,
-                Color::new(0.9, 0.9, 0.9, 0.8),
-            );
-            cx += 16.0;
-        }
-        for i in 0..4 {
-            let bx = x + 12.0 + i as f32 * 40.0;
-            draw_triangle(
-                Vec2::new(bx, y + 8.0),
-                Vec2::new(bx, y + r.3 - 8.0),
-                Vec2::new(bx + 10.0, y + r.3 * 0.5),
-                Color::new(0.85, 0.7, 0.1, 0.9),
-            );
+        let (x, y, w, h) = self.level.runway;
+        if on_screen(x - ox, w + 4.0) {
+            art::runway(x - ox, y + oy, w, h, self.level.accent, self.time);
         }
     }
 
     fn draw_wall(&self, w: &Wall, ox: f32, oy: f32) {
-        let x = w.x - ox;
-        let y = w.y + oy;
-        if x > SCREEN_W || x + w.w < 0.0 {
-            return;
-        }
-        draw_rectangle(x, y, w.w, w.h, WALL_FILL);
-        draw_rectangle(x, y, w.w, 3.0, Color::new(0.72, 0.73, 0.78, 1.0));
-        draw_rectangle(x, y + w.h - 3.0, w.w, 3.0, WALL_EDGE);
-        draw_rectangle_lines(x, y, w.w, w.h, 1.0, WALL_EDGE);
-        let mut sy = y + 6.0;
-        while sy < y + w.h - 6.0 {
-            draw_rectangle(x + 2.0, sy, w.w - 4.0, 2.0, Color::new(0.5, 0.5, 0.55, 0.7));
-            sy += 8.0;
+        if on_screen(w.x - ox, w.w + 6.0) {
+            art::wall(w.x - ox, w.y + oy, w.w, w.h);
         }
     }
 
     fn draw_port(&self, p: &DronePort, ox: f32, oy: f32) {
         let x = p.x - ox;
-        let y = p.y + oy;
-        if !(-12.0..=SCREEN_W + 12.0).contains(&x) {
-            return;
+        if on_screen(x, SPRITE_MARGIN) {
+            let blink = 0.5 + 0.5 * (self.time * 4.0 + p.phase).sin();
+            art::drone_port(Pen::at(x, p.y + oy), blink);
         }
-        draw_circle(x, y, 8.0, Color::new(0.25, 0.26, 0.30, 1.0));
-        draw_circle_lines(x, y, 8.0, 1.5, WALL_EDGE);
-        let blink = 0.5 + 0.5 * (self.time * 4.0 + p.phase).sin();
-        draw_circle(x, y, 3.0, Color::new(1.0, blink * 0.8, 0.1, 1.0));
     }
 
     fn draw_enemy(&self, e: &Enemy, ox: f32, oy: f32) {
-        if !e.active {
-            return;
-        }
         let x = e.x - ox;
-        let y = e.y + oy;
-        if !(-16.0..=SCREEN_W + 16.0).contains(&x) {
+        if !e.active || !on_screen(x, SPRITE_MARGIN) {
             return;
         }
+        let pen = Pen::at(x, e.y + oy);
+        // Sprites face right, so turn them to where they are going.
+        let facing = if e.vx < 0.0 { -1.0 } else { 1.0 };
         match e.kind {
-            EnemyKind::Fighter => {
-                draw_triangle(
-                    Vec2::new(x - 7.0, y - 6.0),
-                    Vec2::new(x - 7.0, y + 6.0),
-                    Vec2::new(x + 8.0, y),
-                    Color::new(0.85, 0.2, 0.2, 1.0),
-                );
-                draw_circle(x, y, 1.5, Color::new(1.0, 0.8, 0.4, 1.0));
-            }
+            EnemyKind::Fighter => art::fighter(pen.stretched(facing, 1.0), self.time),
             EnemyKind::Elite => {
-                draw_poly(
-                    x,
-                    y,
-                    4,
-                    8.0,
-                    self.time * 2.0,
-                    Color::new(0.9, 0.15, 0.7, 1.0),
-                );
-                draw_circle(x, y, 2.5, WHITE);
+                let heading = e.vy.atan2(e.vx.abs()) * facing;
+                art::elite(pen.stretched(facing, 1.0).turned(heading), self.time);
             }
-            EnemyKind::Parked => {
-                draw_rectangle(x - 6.0, y - 4.0, 12.0, 8.0, Color::new(0.8, 0.3, 0.2, 1.0));
-                draw_circle(x, y, 2.0, Color::new(1.0, 0.85, 0.3, 1.0));
-                draw_rectangle_lines(
-                    x - 6.0,
-                    y - 4.0,
-                    12.0,
-                    8.0,
-                    1.0,
-                    Color::new(0.4, 0.1, 0.1, 1.0),
-                );
-            }
+            // Parked fighters look towards the stern, where the Manta comes from.
+            EnemyKind::Parked => art::parked_fighter(pen.stretched(-1.0, 1.0)),
         }
     }
 
     fn draw_drone(&self, d: &Drone, ox: f32, oy: f32) {
         let x = d.x - ox;
-        let y = d.y + oy;
-        if !(-12.0..=SCREEN_W + 12.0).contains(&x) {
-            return;
+        if on_screen(x, SPRITE_MARGIN) {
+            // Warning flash as it nears the end of its life.
+            let expiring = d.life < 2.0 && (self.time * 8.0) as i32 % 2 == 0;
+            art::drone(Pen::at(x, d.y + oy), d.spin, expiring);
         }
-        // Warning flash as it nears the end of its life.
-        let warn = d.life < 2.0 && (self.time * 8.0) as i32 % 2 == 0;
-        let c = if warn {
-            Color::new(1.0, 0.3, 0.2, 1.0)
-        } else {
-            Color::new(0.9, 0.9, 0.95, 1.0)
-        };
-        draw_poly(x, y, 6, 5.0, d.spin, c);
-        draw_circle(x, y, 2.0, Color::new(1.0, 0.6, 0.1, 1.0));
     }
 
     fn draw_target(&self, t: &Target, ox: f32, oy: f32) {
         let x = t.x - ox;
-        let y = t.y + oy;
-        if !(-14.0..=SCREEN_W + 14.0).contains(&x) {
+        if !on_screen(x, SPRITE_MARGIN) {
             return;
         }
-        let y = y + (self.time * 2.0 + t.phase).sin();
-        let hit = t.health < t.max_health && t.health > 0;
-
+        let y = t.y + oy + (self.time * 2.0 + t.phase).sin();
+        let pen = Pen::at(x, y);
         match t.kind {
-            TargetKind::ToiletPaper => {
-                draw_circle(x, y, 6.0, WHITE);
-                draw_circle(x, y, 2.0, PORCELAIN_DARK);
-                draw_rectangle(x - 6.0, y - 1.0, 12.0, 2.0, Color::new(0.8, 0.8, 0.85, 1.0));
-            }
-            TargetKind::RubberDuck => {
-                draw_circle(x, y, 6.0, Color::new(1.0, 0.85, 0.1, 1.0));
-                draw_circle(x - 3.0, y - 5.0, 3.5, Color::new(1.0, 0.9, 0.2, 1.0));
-                draw_triangle(
-                    Vec2::new(x + 5.0, y - 1.0),
-                    Vec2::new(x + 5.0, y + 2.0),
-                    Vec2::new(x + 10.0, y + 0.5),
-                    Color::new(1.0, 0.5, 0.05, 1.0),
-                );
-                draw_circle(x - 3.5, y - 6.0, 0.8, BLACK);
-            }
-            TargetKind::AirFreshener => {
-                draw_rectangle(x - 4.0, y - 6.0, 8.0, 12.0, Color::new(0.2, 0.85, 0.4, 1.0));
-                draw_rectangle(x - 2.0, y - 9.0, 4.0, 3.0, Color::new(0.1, 0.5, 0.2, 1.0));
-                draw_rectangle_lines(
-                    x - 4.0,
-                    y - 6.0,
-                    8.0,
-                    12.0,
-                    1.0,
-                    Color::new(0.1, 0.5, 0.2, 1.0),
-                );
-            }
-            TargetKind::Plunger => {
-                draw_rectangle(
-                    x - 1.0,
-                    y - 8.0,
-                    2.0,
-                    10.0,
-                    Color::new(0.65, 0.45, 0.2, 1.0),
-                );
-                draw_circle(x, y + 4.0, 5.0, Color::new(0.75, 0.35, 0.15, 1.0));
-                draw_rectangle(
-                    x - 5.0,
-                    y + 4.0,
-                    10.0,
-                    3.0,
-                    Color::new(0.55, 0.25, 0.1, 1.0),
-                );
-            }
-            TargetKind::ToiletBrush => {
-                draw_rectangle(x - 1.0, y - 9.0, 2.0, 8.0, Color::new(0.9, 0.9, 0.95, 1.0));
-                draw_circle(x, y - 3.0, 4.0, Color::new(0.85, 0.9, 0.95, 1.0));
-                draw_rectangle(x - 4.0, y - 3.0, 8.0, 8.0, Color::new(0.7, 0.8, 0.9, 1.0));
-            }
-            TargetKind::ScrubberBot => {
-                draw_rectangle(
-                    x - 5.0,
-                    y - 5.0,
-                    10.0,
-                    10.0,
-                    Color::new(0.4, 0.45, 0.55, 1.0),
-                );
-                draw_rectangle_lines(
-                    x - 5.0,
-                    y - 5.0,
-                    10.0,
-                    10.0,
-                    1.0,
-                    Color::new(0.2, 0.25, 0.35, 1.0),
-                );
-                draw_circle(x, y, 2.0, Color::new(1.0, 0.3, 0.2, 1.0));
-                draw_rectangle(x - 6.0, y + 5.0, 12.0, 2.0, Color::new(0.9, 0.9, 0.5, 1.0));
-            }
+            TargetKind::ToiletPaper => art::toilet_paper(pen),
+            TargetKind::RubberDuck => art::rubber_duck(pen),
+            TargetKind::AirFreshener => art::air_freshener(pen, self.time + t.phase),
+            TargetKind::Plunger => art::plunger(pen),
+            TargetKind::ToiletBrush => art::toilet_brush(pen),
+            TargetKind::ScrubberBot => art::scrubber_bot(pen, self.time + t.phase),
         }
-
-        if hit {
-            draw_circle_lines(x, y, t.kind.radius() + 2.0, 1.0, WHITE);
+        if t.health < t.max_health {
+            draw_circle_lines(x, y, t.kind.radius() + 5.0, 1.0, WHITE);
         }
     }
 
     fn draw_manta(&self, ox: f32, oy: f32) {
-        if self.manta.invuln > 0.0 && (self.time * 12.0) as i32 % 2 == 0 {
+        let m = &self.manta;
+        if m.invuln > 0.0 && (self.time * 12.0) as i32 % 2 == 0 {
             return;
         }
-        let x = self.manta.x - ox;
-        let y = self.manta.y + oy;
-        let f = self.manta.facing;
-
-        if self.manta.edge_on {
-            let ex = x - 9.0 * f;
-            draw_rectangle(x - 8.0, y - 1.5, 17.0, 3.0, Color::new(0.9, 0.93, 1.0, 1.0));
-            draw_triangle(
-                Vec2::new(x + 9.0 * f, y - 2.0),
-                Vec2::new(x + 9.0 * f, y + 2.0),
-                Vec2::new(x + 13.0 * f, y),
-                Color::new(0.6, 0.75, 1.0, 1.0),
-            );
-            draw_triangle(
-                Vec2::new(ex, y - 1.5),
-                Vec2::new(ex, y + 1.5),
-                Vec2::new(ex - 5.0 * f, y),
-                Color::new(1.0, 0.6, 0.1, 0.9),
-            );
+        let pen = Pen::at(m.x - ox, m.y + oy).stretched(m.facing, 1.0);
+        if m.edge_on {
+            art::manta_edge_on(pen, m.engine);
             return;
         }
-
-        let ex = x - 9.0 * f;
-        let flick = 4.0 + (self.manta.engine * 3.0).sin() * 2.0;
-        draw_triangle(
-            Vec2::new(ex, y - 3.0),
-            Vec2::new(ex, y + 3.0),
-            Vec2::new(ex - flick * f, y),
-            Color::new(1.0, 0.65, 0.1, 0.9),
-        );
-        draw_triangle(
-            Vec2::new(ex, y - 1.6),
-            Vec2::new(ex, y + 1.6),
-            Vec2::new(ex - flick * 0.6 * f, y),
-            Color::new(1.0, 0.95, 0.6, 0.95),
-        );
-
-        let pts = [(11.0, 0.0), (-2.0, -7.0), (-8.0, 0.0), (-2.0, 7.0)];
-        let squash = if self.manta.backward_roll > 0.0 {
-            let p = (1.0 - self.manta.backward_roll / 0.42).clamp(0.0, 1.0);
-            (p * std::f32::consts::TAU).cos().abs().max(0.18)
+        // A backward roll turns the ship right over, so its belly shows halfway through.
+        let turn = if m.backward_roll > 0.0 {
+            let p = (1.0 - m.backward_roll / 0.42).clamp(0.0, 1.0);
+            (p * std::f32::consts::TAU).cos()
         } else {
             1.0
         };
-        let rot = self.manta.bank.to_radians();
-        let (s, c) = rot.sin_cos();
-        let tp: Vec<Vec2> = pts
-            .iter()
-            .map(|&(px, py)| {
-                let px = px * f;
-                let py = py * squash;
-                Vec2::new(x + px * c - py * s, y + px * s + py * c)
-            })
-            .collect();
-        draw_triangle(tp[0], tp[1], tp[3], Color::new(0.92, 0.95, 1.0, 1.0));
-        draw_triangle(tp[1], tp[2], tp[3], Color::new(0.72, 0.78, 0.9, 1.0));
-        draw_circle(x + 2.0 * f, y, 2.2, Color::new(0.25, 0.65, 1.0, 1.0));
+        let pen = pen
+            .stretched(1.0, turn.abs().max(0.18))
+            .turned(m.bank.to_radians());
+        art::manta(pen, turn < 0.0, m.engine);
     }
 
     fn draw_hud(&self) {
@@ -1931,14 +1850,7 @@ impl ScrollGame {
         draw_text(&hi, SCREEN_W - d.width - 6.0, 12.0, 14.0, YELLOW);
 
         for i in 0..self.manta.lives.min(6) {
-            let bx = 8.0 + i as f32 * 11.0;
-            let by = 22.0;
-            draw_triangle(
-                Vec2::new(bx + 4.0, by),
-                Vec2::new(bx, by + 6.0),
-                Vec2::new(bx + 8.0, by + 6.0),
-                Color::new(0.9, 0.95, 1.0, 1.0),
-            );
+            art::life_icon(11.0 + i as f32 * 11.0, 19.0);
         }
 
         let left = self.targets_left();
@@ -2000,7 +1912,7 @@ impl ScrollGame {
                     } else {
                         Color::new(1.0, 1.0, 1.0, 1.0)
                     };
-                    draw_text(txt, (SCREEN_W - d.width) / 2.0, 78.0, 10.0, c);
+                    draw_text_on_hull(txt, (SCREEN_W - d.width) / 2.0, 78.0, 10.0, c);
                     break;
                 }
             }
@@ -2010,7 +1922,7 @@ impl ScrollGame {
         if !self.started {
             let txt = "TIP: HOLD SHIFT TO ROLL EDGE-ON FOR NARROW GAPS";
             let d = measure_text(txt, None, 10, 1.0);
-            draw_text(
+            draw_text_on_hull(
                 txt,
                 (SCREEN_W - d.width) / 2.0,
                 126.0,
@@ -2022,7 +1934,7 @@ impl ScrollGame {
         // Landing progress.
         if self.can_land && self.landing_progress > 0.0 {
             let frac = (self.landing_progress / 0.9).clamp(0.0, 1.0);
-            draw_text("LANDING", 140.0, 148.0, 10.0, WHITE);
+            draw_text_on_hull("LANDING", 140.0, 148.0, 10.0, WHITE);
             draw_rectangle(100.0, 152.0, 120.0, 6.0, Color::new(0.2, 0.2, 0.3, 1.0));
             draw_rectangle(100.0, 152.0, 120.0 * frac, 6.0, GREEN);
         }
@@ -2030,14 +1942,14 @@ impl ScrollGame {
         // Escape banner.
         if self.mode == Mode::Escape {
             let d = measure_text("ESCAPE!", None, 22, 1.0);
-            draw_text("ESCAPE!", (SCREEN_W - d.width) / 2.0, 56.0, 22.0, GOLD);
+            draw_text_on_hull("ESCAPE!", (SCREEN_W - d.width) / 2.0, 56.0, 22.0, GOLD);
         }
 
         if let Some((m, _)) = &self.msg {
             let flash = m == "LAND NOW!" && (self.time * 4.0) as i32 % 2 == 0;
             if !flash {
                 let d = measure_text(m, None, 20, 1.0);
-                draw_text(m, (SCREEN_W - d.width) / 2.0, 100.0, 20.0, GOLD);
+                draw_text_on_hull(m, (SCREEN_W - d.width) / 2.0, 100.0, 20.0, GOLD);
             }
         }
     }
@@ -2067,10 +1979,13 @@ impl ScrollGame {
             );
             draw_rectangle_lines(40.0, 46.0, 240.0, 8.0, 1.0, WHITE);
 
+            let pulling = if it.flash_ok { it.flash / 0.22 } else { 0.0 };
+            art::fuel_chamber(40.0, 62.0, 240.0, it.rods, pulling, self.time);
+
             // Timing track.
             let tx = 40.0;
             let tw = 240.0;
-            let ty = 112.0;
+            let ty = 116.0;
             draw_rectangle(tx, ty - 6.0, tw, 12.0, Color::new(0.1, 0.1, 0.14, 1.0));
             draw_rectangle(
                 tx + (it.zone - it.zone_half) * tw,

@@ -85,6 +85,7 @@ src/
   game/
     mod.rs             module wiring
     scroll.rs          scrolling gameplay (world, Manta, HUD)
+    art.rs             ships, targets and scenery, drawn from shapes
     theme.rs           the fifteen dreadnought colour schemes
     rng.rs             small wasm-safe RNG (replaces the rand crate)
     audio.rs           SID-style synth, music and SFX
