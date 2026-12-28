@@ -1044,7 +1044,7 @@ impl AudioEngine {
 
     /// Fill `out` with left and right samples in turn.
     pub fn render(&mut self, out: &mut [f32]) {
-        for pair in out.chunks_exact_mut(2) {
+        for pair in out.as_chunks_mut::<2>().0 {
             let (l, r) = self.sample();
             pair[0] = l;
             pair[1] = r;

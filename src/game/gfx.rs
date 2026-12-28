@@ -291,7 +291,7 @@ mod remote {
             match n(0) {
                 0 => {
                     let texels = |b: &[u8]| -> Vec<[f32; 4]> {
-                        let four = b.chunks_exact(4);
+                        let four = b.as_chunks::<4>().0.iter();
                         four.map(|c| [0, 1, 2, 3].map(|k| f32::from(c[k]) / 255.0))
                             .collect()
                     };
