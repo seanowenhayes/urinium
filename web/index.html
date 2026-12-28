@@ -23,19 +23,13 @@
         #game-container {
             flex: 1 1 auto;
             min-height: 0;
-            display: flex;
-            align-items: center;
-            justify-content: center;
         }
         canvas {
             display: block;
-            width: 960px;
-            height: 600px;
-            image-rendering: pixelated;
-            image-rendering: crisp-edges;
+            width: 100%;
+            height: 100%;
             touch-action: none;
             outline: none;
-            transform-origin: center center;
         }
         #loading {
             position: absolute;
@@ -71,15 +65,15 @@
 </head>
 <body>
     <div id="game-container">
-        <!-- Pixel-art canvas is kept at the native 960x600 and scaled with CSS. -->
-        <canvas id="glcanvas" width="960" height="600" tabindex="1"></canvas>
+        <!-- The game letterboxes itself, at the screen's own resolution. -->
+        <canvas id="glcanvas" tabindex="1"></canvas>
     </div>
     <div id="loading"><h1>URINIUM</h1><p class="blink">LOADING...</p></div>
     <div class="controls">
-        <p><kbd>←</kbd><kbd>→</kbd> Throttle | <kbd>↑</kbd><kbd>↓</kbd> Altitude |
+        <p><kbd>←</kbd><kbd>→</kbd> Throttle, or turn round |
+           <kbd>↑</kbd><kbd>↓</kbd> Move across |
            <kbd>Space</kbd> Fire |
-           <b style="color:#ffd23f">Hold <kbd>Shift</kbd> to Roll Edge-On — fits narrow gaps</b> |
-           hold <kbd>←</kbd>/<kbd>→</kbd> against travel to Backward Roll |
+           <kbd>Shift</kbd> Roll edge-on, for narrow gaps |
            <a href="https://github.com/seanowenhayes/urinium">Source</a></p>
         <p id="needs-keyboard">You need a keyboard to play this one. Try it on a computer.</p>
     </div>
@@ -93,16 +87,6 @@
         (function () {
             const gameCanvas = document.getElementById('glcanvas');
             const loading = document.getElementById('loading');
-            const container = document.getElementById('game-container');
-
-            // Scale the fixed 960x600 bitmap to fit its container without changing
-            // the canvas backing size (the game assumes a 960x600 coordinate space).
-            function fitCanvas() {
-                const scale = Math.min(container.clientWidth / 960, container.clientHeight / 600);
-                gameCanvas.style.transform = 'scale(' + scale + ')';
-            }
-            window.addEventListener('resize', fitCanvas);
-            fitCanvas();
 
             // Keep keyboard focus on the canvas.
             gameCanvas.addEventListener('mousedown', () => gameCanvas.focus());
@@ -117,21 +101,27 @@
             }, 100);
 
             // --- Web Audio bridge ---------------------------------------
-            // Rust pushes generated SID samples through env.js_audio_push; we
-            // schedule them back-to-back on a Web Audio context. The context is
-            // created lazily and resumed on the first user gesture.
+            // The game makes its sound as it goes. Each frame it asks how much is still waiting
+            // to be played and tops that up; we join the pieces end to end. The context is
+            // resumed on the first key press or click, as browsers insist.
             (function () {
                 const SAMPLE_RATE = 44100;
                 let ctx = null;
                 let nextTime = 0;
-                window.__uriniumAudio = { pushes: 0, samples: 0, peak: 0, state: () => (ctx ? ctx.state : 'none') };
+                // Extra sound kept in hand after a gap, given back slowly.
+                let cushion = 0;
+                const stats = window.__uriniumAudio = {
+                    samples: 0, peak: 0, gaps: 0,
+                    state: () => (ctx ? ctx.state : 'none'),
+                    cushion: () => cushion,
+                };
 
                 function ensure() {
                     if (ctx) return;
                     const Ctx = window.AudioContext || window.webkitAudioContext;
                     if (!Ctx) return;
                     ctx = new Ctx({ sampleRate: SAMPLE_RATE });
-                    nextTime = ctx.currentTime + 0.08;
+                    nextTime = ctx.currentTime + 0.05;
                 }
                 function resume() {
                     if (ctx && ctx.state === 'suspended') ctx.resume();
@@ -139,27 +129,78 @@
                 window.addEventListener('pointerdown', resume);
                 window.addEventListener('keydown', resume);
 
-                importObject.env.js_audio_push = function (ptr, len) {
+                importObject.env.js_audio_ahead = function () {
                     ensure();
+                    // With nowhere to play it, there is no point in making any.
+                    if (!ctx || ctx.state !== 'running') return 1;
+                    return nextTime - ctx.currentTime - cushion;
+                };
+                importObject.env.js_audio_push = function (ptr, len) {
                     if (!ctx || len === 0 || !wasm_memory) return;
                     const samples = new Float32Array(wasm_memory.buffer, ptr, len);
-                    const buffer = ctx.createBuffer(1, len, SAMPLE_RATE);
-                    buffer.copyToChannel(samples, 0);
+                    const frames = len / 2;
+                    const buffer = ctx.createBuffer(2, frames, SAMPLE_RATE);
+                    const left = buffer.getChannelData(0);
+                    const right = buffer.getChannelData(1);
+                    let peak = 0;
+                    for (let i = 0; i < frames; i++) {
+                        left[i] = samples[2 * i];
+                        right[i] = samples[2 * i + 1];
+                        peak = Math.max(peak, Math.abs(left[i]));
+                    }
+                    const now = ctx.currentTime;
+                    if (nextTime < now + 0.005) {
+                        // Ran dry: start again a little further ahead.
+                        nextTime = now + 0.02;
+                        cushion = Math.min(cushion + 0.025, 0.15);
+                        stats.gaps++;
+                    } else {
+                        cushion = Math.max(cushion - 0.00002, 0);
+                    }
                     const node = ctx.createBufferSource();
                     node.buffer = buffer;
                     node.connect(ctx.destination);
-                    const now = ctx.currentTime;
-                    if (nextTime < now + 0.02) nextTime = now + 0.02;
                     node.start(nextTime);
-                    nextTime += len / SAMPLE_RATE;
-                    let peak = 0;
-                    for (let i = 0; i < len; i += 8) {
-                        const v = Math.abs(samples[i]);
-                        if (v > peak) peak = v;
+                    nextTime += frames / SAMPLE_RATE;
+                    stats.peak = Math.max(stats.peak, peak);
+                    stats.samples += frames;
+                };
+            })();
+
+            // --- Painting -------------------------------------------------
+            // Artwork is made while loading, and for the next ship during the fly-in. Workers do
+            // it so that the game does not stutter. If they cannot start, the game manages alone.
+            (function () {
+                const free = [];
+                const finished = [];
+                let starting = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 2));
+                let working = 0;
+                function lost() { starting--; }
+                try {
+                    for (let i = starting; i > 0; i--) {
+                        const worker = new Worker('worker.js');
+                        worker.onerror = lost;
+                        worker.onmessage = ({ data }) => {
+                            if (data === 'failed') return lost();
+                            if (data === 'ready') {
+                                starting--;
+                                working++;
+                            } else {
+                                finished.push(data);
+                            }
+                            free.push(worker);
+                        };
                     }
-                    window.__uriniumAudio.peak = Math.max(window.__uriniumAudio.peak, peak);
-                    window.__uriniumAudio.pushes++;
-                    window.__uriniumAudio.samples += len;
+                } catch (e) {
+                    starting = 0;
+                }
+                const env = importObject.env;
+                env.js_work_slots = () => (starting <= 0 && working === 0 ? -1 : free.length);
+                env.js_work_send = (...job) => free.pop().postMessage(job);
+                env.js_work_size = () => (finished.length ? finished[0].length : 0);
+                env.js_work_take = (to) => {
+                    const bytes = finished.shift();
+                    new Uint8Array(wasm_memory.buffer, to, bytes.length).set(bytes);
                 };
             })();
 

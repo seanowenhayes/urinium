@@ -1,624 +1,239 @@
-//! Audio system - SID-style synthesis (3 voices: pulse, sawtooth, noise) + SFX
-//! Based on MOS 6581/8580 SID chip emulation
+//! Everything you hear, made from scratch as it plays: the band, the effects and the mix.
+//!
+//! The game says how things stand through a [`Mood`] and fires [`Sfx`] as they happen. The band
+//! changes gear on the next bar, the tempo and the strings follow the danger from moment to
+//! moment, and big events push the music out of the way.
 
-use macroquad::prelude::*;
-use std::sync::{Arc, Mutex};
+use super::songs::{gear, next_bar, tempo, Bar};
+pub use super::songs::{Mood, Tune};
+use super::synth::*;
 
-// ========================================================================
-// SID SYNTHESIZER
-// ========================================================================
+pub const SAMPLE_RATE: u32 = 44_100;
 
-pub const SAMPLE_RATE: u32 = 44100;
-
-/// SID Waveforms
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Waveform {
-    Triangle = 0,
-    Sawtooth = 1,
-    Pulse = 2,
-    Noise = 3,
+/// Things that make a noise.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sfx {
+    Start,
+    Fire,
+    EnemyFire,
+    /// A shot that chips a fitting without breaking it.
+    Clink,
+    /// A fitting breaks. Each kind adds a noise of its own.
+    Break(Fitting),
+    EnemyDown,
+    EliteDown,
+    /// The Manta is hit.
+    Hit,
+    /// The Manta is hit for the last time.
+    Death,
+    Roll,
+    EdgeOn,
+    /// Fighters come screaming in.
+    Wave,
+    /// An elite hunter has found you.
+    Elite,
+    Drain,
+    /// A drone's pulse. It gets higher as the drone closes in, from 0 to 1.
+    Ping(f32),
+    /// Only a few targets are left.
+    FewLeft,
+    LandNow,
+    Touchdown,
+    /// A fuel rod slides out: the number pulled so far.
+    Rod(u32),
+    RodMiss,
+    /// One of the last seconds, with how many are left.
+    Second(u32),
+    TakeOff,
+    FinalBlast,
+    ExtraLife,
+    /// The dull thud of something on the ship going up.
+    Rumble,
 }
 
-/// SID Voice (3 voices per SID)
-#[derive(Debug, Clone)]
-pub struct SidVoice {
-    pub frequency: f32,
-    pub waveform: Waveform,
-    pub pulse_width: f32, // 0.0 - 1.0
-    pub attack: f32,      // seconds
-    pub decay: f32,       // seconds
-    pub sustain: f32,     // 0.0 - 1.0
-    pub release: f32,     // seconds
-    pub volume: f32,      // 0.0 - 1.0
-    pub gate: bool,       // key on/off
-    pub filter: bool,     // route through filter
-    pub ring_mod: bool,   // ring modulation with previous voice
-    pub sync: bool,       // sync with previous voice
-
-    // Internal state
-    phase: f32,
-    prev_phase: f32,
-    env_state: EnvelopeState,
-    env_level: f32,
-    noise_lfsr: u32,
-    slide_target: f32,
-    slide_rate: f32,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fitting {
+    China,
+    Duck,
+    Can,
+    Plunger,
+    Robot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EnvelopeState {
-    Idle,
-    Attack,
-    Decay,
-    Sustain,
-    Release,
+#[derive(Clone, Copy, PartialEq)]
+enum Wave {
+    Sine,
+    Saw,
+    Pulse,
+    Noise,
 }
 
-impl Default for SidVoice {
-    fn default() -> Self {
-        Self::new()
-    }
+/// One layer of a sound effect.
+#[derive(Clone)]
+struct Blip {
+    wave: Wave,
+    wait: f32,
+    age: f32,
+    length: f32,
+    attack: f32,
+    /// How sharply it dies away.
+    curve: f32,
+    from: f32,
+    to: f32,
+    /// How fast the pitch gets from one to the other.
+    slide: f32,
+    cut_from: f32,
+    cut_to: f32,
+    q: f32,
+    /// Take the middle of the filter instead of everything below it.
+    band: bool,
+    drive: f32,
+    level: f32,
+    pan: f32,
+    /// How much goes to the room.
+    wet: f32,
+    osc: Osc,
+    noise: Noise,
+    filter: Svf,
 }
 
-impl SidVoice {
-    pub fn new() -> Self {
+impl Blip {
+    fn new(wave: Wave, from: f32, to: f32, length: f32, level: f32) -> Self {
         Self {
-            frequency: 440.0,
-            waveform: Waveform::Triangle,
-            pulse_width: 0.5,
-            attack: 0.01,
-            decay: 0.1,
-            sustain: 0.5,
-            release: 0.5,
-            volume: 1.0,
-            gate: false,
-            filter: false,
-            ring_mod: false,
-            sync: false,
-            phase: 0.0,
-            prev_phase: 0.0,
-            env_state: EnvelopeState::Idle,
-            env_level: 0.0,
-            noise_lfsr: 0x7ffff8,
-            slide_target: 440.0,
-            slide_rate: 0.0,
+            wave,
+            wait: 0.0,
+            age: 0.0,
+            length,
+            attack: 0.002,
+            curve: 4.0,
+            from,
+            to,
+            slide: 4.0,
+            cut_from: 18_000.0,
+            cut_to: 18_000.0,
+            q: 0.7,
+            band: false,
+            drive: 0.0,
+            level,
+            pan: 0.0,
+            wet: 0.15,
+            osc: Osc::default(),
+            noise: Noise(1),
+            filter: Svf::default(),
         }
     }
-
-    pub fn note_on(&mut self, freq: f32) {
-        self.frequency = freq;
-        self.gate = true;
-        self.env_state = EnvelopeState::Attack;
-        self.env_level = 0.0;
-        self.phase = 0.0;
-        self.slide_target = freq;
-        self.slide_rate = 0.0;
+    fn wait(mut self, s: f32) -> Self {
+        self.wait = s;
+        self
+    }
+    fn attack(mut self, s: f32) -> Self {
+        self.attack = s;
+        self
+    }
+    fn curve(mut self, c: f32) -> Self {
+        self.curve = c;
+        self
+    }
+    fn slide(mut self, s: f32) -> Self {
+        self.slide = s;
+        self
+    }
+    fn cut(mut self, from: f32, to: f32) -> Self {
+        (self.cut_from, self.cut_to) = (from, to);
+        self
+    }
+    fn band(mut self, from: f32, to: f32, q: f32) -> Self {
+        (self.cut_from, self.cut_to, self.q, self.band) = (from, to, q, true);
+        self
+    }
+    fn drive(mut self, d: f32) -> Self {
+        self.drive = d;
+        self
+    }
+    fn wet(mut self, w: f32) -> Self {
+        self.wet = w;
+        self
     }
 
-    pub fn note_off(&mut self) {
-        self.gate = false;
-        self.env_state = EnvelopeState::Release;
-    }
-
-    /// Portamento: glide the pitch to `target` over `seconds`.
-    pub fn glide_to(&mut self, target: f32, seconds: f32) {
-        if seconds > 0.0 {
-            self.slide_target = target;
-            self.slide_rate = (target - self.frequency) / seconds;
+    /// The next sample, or nothing once it has finished.
+    fn run(&mut self) -> Option<f32> {
+        if self.wait > 0.0 {
+            self.wait -= DT;
+            return Some(0.0);
         }
-    }
-
-    pub fn set_envelope(&mut self, attack: f32, decay: f32, sustain: f32, release: f32) {
-        self.attack = attack.max(0.001);
-        self.decay = decay.max(0.001);
-        self.sustain = sustain.clamp(0.0, 1.0);
-        self.release = release.max(0.001);
-    }
-
-    pub fn set_waveform(&mut self, wf: Waveform) {
-        self.waveform = wf;
-    }
-
-    pub fn set_pulse_width(&mut self, pw: f32) {
-        self.pulse_width = pw.clamp(0.0, 1.0);
-    }
-
-    /// Generate one sample
-    pub fn tick(&mut self, dt: f32, filter_output: f32) -> f32 {
-        // Portamento glide.
-        if self.slide_rate != 0.0 {
-            self.frequency += self.slide_rate * dt;
-            if (self.slide_rate > 0.0 && self.frequency >= self.slide_target)
-                || (self.slide_rate < 0.0 && self.frequency <= self.slide_target)
-            {
-                self.frequency = self.slide_target;
-                self.slide_rate = 0.0;
-            }
+        let t = self.age / self.length;
+        if t >= 1.0 {
+            return None;
         }
-
-        // Update phase
-        self.prev_phase = self.phase;
-        self.phase += self.frequency * dt;
-        self.phase = self.phase.fract();
-
-        // Sync: reset phase when previous voice wraps
-        if self.sync && self.prev_phase > self.phase {
-            self.phase = 0.0;
-        }
-
-        // Generate waveform
-        let raw = match self.waveform {
-            Waveform::Triangle => {
-                let t = self.phase * 2.0;
-                if t < 1.0 {
-                    t
-                } else {
-                    2.0 - t
-                }
-            }
-            Waveform::Sawtooth => self.phase,
-            Waveform::Pulse => {
-                if self.phase < self.pulse_width {
-                    1.0
-                } else {
-                    -1.0
-                }
-            }
-            Waveform::Noise => {
-                // 23-bit LFSR
-                self.noise_lfsr = (self.noise_lfsr >> 1)
-                    | (((self.noise_lfsr
-                        ^ (self.noise_lfsr >> 1)
-                        ^ (self.noise_lfsr >> 2)
-                        ^ (self.noise_lfsr >> 17))
-                        & 1)
-                        << 22);
-                (self.noise_lfsr as f32 / 0x7fffff as f32) * 2.0 - 1.0
-            }
+        let k = 1.0 - (-t * self.slide).exp();
+        let k = k / (1.0 - (-self.slide).exp());
+        let f = self.from * (self.to / self.from).powf(k);
+        let x = match self.wave {
+            Wave::Sine => self.osc.sine(f),
+            Wave::Saw => self.osc.saw(f),
+            Wave::Pulse => self.osc.pulse(f, 0.35),
+            Wave::Noise => self.noise.hiss(),
         };
-
-        // Ring modulation: multiply with previous voice's triangle output
-        let output = if self.ring_mod && filter_output != 0.0 {
-            raw * filter_output
-        } else {
-            raw
-        };
-
-        // Envelope
-        self.update_envelope(dt);
-        output * self.env_level * self.volume
-    }
-
-    fn update_envelope(&mut self, dt: f32) {
-        match self.env_state {
-            EnvelopeState::Attack => {
-                self.env_level += dt / self.attack;
-                if self.env_level >= 1.0 {
-                    self.env_level = 1.0;
-                    self.env_state = EnvelopeState::Decay;
-                }
-            }
-            EnvelopeState::Decay => {
-                self.env_level -= dt / self.decay * (1.0 - self.sustain);
-                if self.env_level <= self.sustain {
-                    self.env_level = self.sustain;
-                    self.env_state = EnvelopeState::Sustain;
-                }
-            }
-            EnvelopeState::Sustain => {
-                if !self.gate {
-                    self.env_state = EnvelopeState::Release;
-                }
-            }
-            EnvelopeState::Release => {
-                self.env_level -= dt / self.release;
-                if self.env_level <= 0.0 {
-                    self.env_level = 0.0;
-                    self.env_state = EnvelopeState::Idle;
-                }
-            }
-            EnvelopeState::Idle => {}
+        let cut = self.cut_from * (self.cut_to / self.cut_from).powf(k);
+        let b = self.filter.run(x, cut, self.q);
+        let mut x = if self.band { b.band } else { b.low };
+        if self.drive > 0.0 {
+            x = (x * (1.0 + self.drive)).tanh();
         }
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.env_state != EnvelopeState::Idle || self.gate
+        let rise = (self.age / self.attack).min(1.0);
+        // Fade the very end so that nothing clicks.
+        let fall = (-t * self.curve).exp() * ((1.0 - t) * 12.0).min(1.0);
+        self.age += DT;
+        Some(x * rise * fall * self.level)
     }
 }
 
-/// SID Filter (state-variable multimode)
-#[derive(Debug, Clone)]
-pub struct SidFilter {
-    pub cutoff: f32,    // 0.0 - 1.0 (maps to ~30Hz-12kHz)
-    pub resonance: f32, // 0.0 - 1.0
-    pub mode_lp: bool,
-    pub mode_bp: bool,
-    pub mode_hp: bool,
-    pub voice3_off: bool, // Voice 3 off disconnects oscillator from filter
-
-    // State variable filter state
-    low: f32,
-    band: f32,
+/// Slow changes that follow the game without stepping.
+#[derive(Default)]
+struct Controls {
+    tension: Smooth,
+    strings: Smooth,
+    heart: Smooth,
+    throttle: Smooth,
+    rumble: Smooth,
+    gain: Smooth,
+    muffle: Smooth,
 }
 
-impl Default for SidFilter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SidFilter {
-    pub fn new() -> Self {
-        Self {
-            cutoff: 0.5,
-            resonance: 0.0,
-            mode_lp: true,
-            mode_bp: false,
-            mode_hp: false,
-            voice3_off: false,
-            low: 0.0,
-            band: 0.0,
-        }
-    }
-
-    pub fn set_cutoff(&mut self, c: f32) {
-        self.cutoff = c.clamp(0.0, 1.0);
-    }
-
-    pub fn set_resonance(&mut self, r: f32) {
-        self.resonance = r.clamp(0.0, 1.0);
-    }
-
-    pub fn set_mode(&mut self, lp: bool, bp: bool, hp: bool) {
-        self.mode_lp = lp;
-        self.mode_bp = bp;
-        self.mode_hp = hp;
-    }
-
-    /// Process audio through filter.
-    ///
-    /// Chamberlin state-variable filter. The frequency coefficient uses the exact
-    /// `2*sin(pi*fc/fs)` form and is clamped for stability; `q` is the damping
-    /// factor (small = resonant), not the Q factor.
-    pub fn process(&mut self, input: f32) -> f32 {
-        let fc = (self.cutoff * 0.25).clamp(0.0, 0.24);
-        let f = 2.0 * (std::f32::consts::PI * fc).sin();
-        let q = (1.0 - self.resonance * 0.9).clamp(0.05, 1.0);
-
-        self.low += f * self.band;
-        let high = input - self.low - q * self.band;
-        self.band += f * high;
-
-        let mut output = 0.0;
-        if self.mode_lp {
-            output += self.low;
-        }
-        if self.mode_bp {
-            output += self.band;
-        }
-        if self.mode_hp {
-            output += high;
-        }
-        if !(self.mode_lp || self.mode_bp || self.mode_hp) {
-            output = input;
-        }
-
-        output
-    }
-}
-
-/// Complete SID Chip (3 voices + filter)
-#[derive(Debug, Clone)]
-pub struct SidChip {
-    pub voices: [SidVoice; 3],
-    pub filter: SidFilter,
-    pub master_volume: f32,
-}
-
-impl Default for SidChip {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SidChip {
-    pub fn new() -> Self {
-        Self {
-            voices: [SidVoice::new(), SidVoice::new(), SidVoice::new()],
-            filter: SidFilter::new(),
-            master_volume: 1.0,
-        }
-    }
-
-    /// Generate one sample frame (stereo: left + right mixed)
-    pub fn tick(&mut self, dt: f32) -> f32 {
-        // Voice 1
-        let v1_out = self.voices[0].tick(dt, 0.0);
-
-        // Voice 2 (can ring modulate with voice 1)
-        let v2_out = self.voices[1].tick(dt, if self.voices[1].ring_mod { v1_out } else { 0.0 });
-
-        // Voice 3 (can ring modulate with voice 2)
-        let v3_out = self.voices[2].tick(dt, if self.voices[2].ring_mod { v2_out } else { 0.0 });
-
-        // Mix voices (voice 3 goes to filter if not disabled)
-        let mut mixed = v1_out + v2_out;
-        if !self.filter.voice3_off {
-            mixed += v3_out;
-        }
-
-        // Filter
-        let filtered = self.filter.process(mixed);
-
-        // Add voice 3 direct if filter off for it
-        if self.filter.voice3_off {
-            mixed = filtered + v3_out;
-        } else {
-            mixed = filtered;
-        }
-
-        mixed * self.master_volume
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.voices.iter().any(|v| v.is_active())
-    }
-}
-
-// ========================================================================
-// MUSIC SEQUENCER
-// ========================================================================
-
-/// Musical note
-#[derive(Debug, Clone, Copy)]
-pub struct Note {
-    pub frequency: f32,
-    pub duration: f32, // beats
-    pub voice: usize,  // 0-2
-    pub waveform: Waveform,
-    pub pulse_width: Option<f32>,
-    pub slide_to: Option<f32>, // Portamento target
-}
-
-/// Music pattern (16 steps typical)
-#[derive(Debug, Clone)]
-pub struct Pattern {
-    pub steps: Vec<Option<Note>>,
-    pub step_len: f32, // beats per step
-    pub loop_pattern: bool,
-}
-
-impl Pattern {
-    pub fn new(steps: usize) -> Self {
-        Self {
-            steps: vec![None; steps],
-            step_len: 0.25, // 16th notes
-            loop_pattern: true,
-        }
-    }
-
-    pub fn set_note(&mut self, step: usize, note: Note) {
-        if step < self.steps.len() {
-            self.steps[step] = Some(note);
-        }
-    }
-}
-
-/// Arpeggio pattern (for "chords" on single voice)
-#[derive(Debug, Clone)]
-pub struct Arpeggio {
-    pub intervals: Vec<i32>, // Semitone offsets from root
-    pub speed: f32,          // Steps per beat
-    pub current: usize,
-    pub timer: f32,
-}
-
-impl Arpeggio {
-    pub fn new(intervals: Vec<i32>, speed: f32) -> Self {
-        Self {
-            intervals,
-            speed,
-            current: 0,
-            timer: 0.0,
-        }
-    }
-
-    pub fn tick(&mut self, dt: f32, bpm: f32) -> i32 {
-        self.timer += dt * bpm / 60.0 * self.speed;
-        if self.timer >= 1.0 {
-            self.timer -= 1.0;
-            self.current = (self.current + 1) % self.intervals.len();
-        }
-        self.intervals[self.current]
-    }
-}
-
-/// Music track with multiple patterns
-#[derive(Debug, Clone)]
-pub struct MusicTrack {
-    pub patterns: Vec<Pattern>,
-    pub pattern_order: Vec<usize>,
-    pub bpm: f32,
-    pub rows_per_beat: f32,
-    pub current_pattern: usize,
-    pub current_row: usize,
-    pub row_timer: f32,
-    pub arpeggios: [Option<Arpeggio>; 3],
-    /// Rows remaining before each voice is released.
-    gate_rows: [f32; 3],
-    gate_active: [bool; 3],
-}
-
-impl MusicTrack {
-    pub fn new(bpm: f32) -> Self {
-        Self {
-            patterns: Vec::new(),
-            pattern_order: Vec::new(),
-            bpm,
-            rows_per_beat: 4.0,
-            current_pattern: 0,
-            current_row: 0,
-            row_timer: 0.0,
-            arpeggios: [None, None, None],
-            gate_rows: [0.0; 3],
-            gate_active: [false; 3],
-        }
-    }
-
-    pub fn add_pattern(&mut self, pattern: Pattern) -> usize {
-        let idx = self.patterns.len();
-        self.patterns.push(pattern);
-        idx
-    }
-
-    pub fn set_arpeggio(&mut self, voice: usize, arp: Arpeggio) {
-        if voice < 3 {
-            self.arpeggios[voice] = Some(arp);
-        }
-    }
-
-    /// Update the sequencer. Notes are triggered only when the row advances
-    /// (previously they were retriggered every call, machine-gunning the
-    /// envelope), and each note is released after its duration.
-    pub fn update(&mut self, dt: f32, sid: &mut SidChip) -> Vec<(usize, f32, bool)> {
-        let mut events = Vec::new();
-        self.row_timer += dt;
-
-        let row_duration = 60.0 / self.bpm / self.rows_per_beat;
-        if row_duration <= 0.0 {
-            return events;
-        }
-
-        // Cap catch-up so a long stall can't spin through the whole song.
-        let mut steps = 0;
-        while self.row_timer >= row_duration && steps < 16 {
-            self.row_timer -= row_duration;
-            steps += 1;
-
-            // Release voices whose gate has expired.
-            for v in 0..3 {
-                if self.gate_active[v] {
-                    self.gate_rows[v] -= 1.0;
-                    if self.gate_rows[v] <= 0.0 {
-                        sid.voices[v].note_off();
-                        self.gate_active[v] = false;
-                    }
-                }
-            }
-
-            self.current_row += 1;
-
-            // Check pattern end
-            if let Some(pattern) = self.patterns.get(
-                self.pattern_order
-                    .get(self.current_pattern)
-                    .copied()
-                    .unwrap_or(0),
-            ) {
-                if self.current_row >= pattern.steps.len() {
-                    if pattern.loop_pattern {
-                        self.current_row = 0;
-                    } else if self.current_pattern + 1 < self.pattern_order.len() {
-                        self.current_pattern += 1;
-                        self.current_row = 0;
-                    } else if self.pattern_order.len() > 1 {
-                        // Loop song
-                        self.current_pattern = 0;
-                        self.current_row = 0;
-                    } else {
-                        self.current_row = 0;
-                    }
-                }
-            }
-
-            // Trigger notes at the new row
-            if let Some(pattern_idx) = self.pattern_order.get(self.current_pattern).copied() {
-                if let Some(pattern) = self.patterns.get(pattern_idx) {
-                    if let Some(note) = pattern.steps.get(self.current_row).and_then(|n| *n) {
-                        let voice = &mut sid.voices[note.voice];
-                        let freq = if let Some(arp) = &mut self.arpeggios[note.voice] {
-                            let offset = arp.tick(row_duration, self.bpm);
-                            note.frequency * 2.0_f32.powf(offset as f32 / 12.0)
-                        } else {
-                            note.frequency
-                        };
-                        voice.note_on(freq);
-                        voice.set_waveform(note.waveform);
-                        if let Some(pw) = note.pulse_width {
-                            voice.set_pulse_width(pw);
-                        }
-                        // Per-voice envelope: plucked guitar/bass, not a drone.
-                        let env = match note.voice {
-                            1 => (0.005, 0.10, 0.45, 0.10), // bass
-                            2 => (0.003, 0.12, 0.12, 0.07), // rhythm guitar (palm muted)
-                            _ => (0.005, 0.18, 0.28, 0.14), // lead guitar
-                        };
-                        voice.set_envelope(env.0, env.1, env.2, env.3);
-                        if let Some(target) = note.slide_to {
-                            let beat_seconds = row_duration * self.rows_per_beat;
-                            voice.glide_to(target, note.duration * beat_seconds);
-                        }
-                        self.gate_rows[note.voice] = (note.duration * self.rows_per_beat).max(1.0);
-                        self.gate_active[note.voice] = true;
-                        events.push((note.voice, freq, true));
-                    }
-                }
-            }
-        }
-
-        events
-    }
-}
-
-// ========================================================================
-// AUDIO ENGINE (generates samples, plays via macroquad)
-// ========================================================================
-
-/// Audio buffer for generated sound
-#[derive(Debug)]
-pub struct AudioBuffer {
-    samples: Vec<f32>,
-}
-
-impl AudioBuffer {
-    pub fn new(duration_sec: f32, sample_rate: u32) -> Self {
-        let len = (duration_sec * sample_rate as f32) as usize;
-        Self {
-            samples: vec![0.0; len],
-        }
-    }
-
-    pub fn as_slice(&self) -> &[f32] {
-        &self.samples
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [f32] {
-        &mut self.samples
-    }
-}
-
-/// Audio engine - generates SID audio and plays via macroquad
-#[derive(Debug)]
 pub struct AudioEngine {
-    sid: Arc<Mutex<SidChip>>,
-    music: Option<MusicTrack>,
-    music_playing: bool,
-    sfx_sid: SidChip, // Separate SID for SFX (voice stealing)
-    sfx_queue: Vec<SfxEvent>,
-    buffer: Vec<f32>,
-    buffer_pos: usize,
-}
-
-#[derive(Debug, Clone)]
-struct SfxEvent {
-    voice: usize,
-    frequency: f32,
-    waveform: Waveform,
-    duration: f32,
-    envelope: (f32, f32, f32, f32), // A, D, S, R
-    start_time: f32,
-    /// Optional pitch target to slide toward over the duration.
-    slide_to: Option<f32>,
+    mood: Mood,
+    // The sequencer.
+    playing: Tune,
+    gear: usize,
+    bar_number: usize,
+    bar: Option<&'static Bar>,
+    step: usize,
+    until_step: f32,
+    root: f32,
+    // The band.
+    guitars: [Guitar; 2],
+    bass: Bass,
+    lead: Lead,
+    lead_level: f32,
+    strings: Strings,
+    drums: Drums,
+    echo: Echo,
+    // Effects.
+    blips: Vec<Blip>,
+    room: Room,
+    engine: [Osc; 2],
+    engine_filter: Svf,
+    rumble_filter: Svf,
+    noise: Noise,
+    heart_phase: f32,
+    heart: Osc,
+    // The mix.
+    now: Controls,
+    duck: f32,
+    /// Left after a blow: hearing comes back slowly.
+    daze: f32,
+    master_low: [Svf; 2],
+    seed: u32,
 }
 
 impl Default for AudioEngine {
@@ -627,1047 +242,813 @@ impl Default for AudioEngine {
     }
 }
 
+const MAX_BLIPS: usize = 64;
+
 impl AudioEngine {
     pub fn new() -> Self {
         Self {
-            sid: Arc::new(Mutex::new(SidChip::new())),
-            music: None,
-            music_playing: false,
-            sfx_sid: SidChip::new(),
-            sfx_queue: Vec::new(),
-            buffer: vec![0.0; 4096],
-            buffer_pos: 0,
+            mood: Mood::default(),
+            playing: Tune::Silence,
+            gear: 0,
+            bar_number: 0,
+            bar: None,
+            step: 0,
+            until_step: 0.0,
+            root: 0.0,
+            guitars: [Guitar::new(1.0025, 3), Guitar::new(0.9972, 11)],
+            bass: Bass::default(),
+            lead: Lead::default(),
+            lead_level: 1.0,
+            strings: Strings::new(),
+            drums: Drums::new(),
+            echo: Echo::new(),
+            blips: Vec::with_capacity(MAX_BLIPS),
+            room: Room::new(),
+            engine: Default::default(),
+            engine_filter: Svf::default(),
+            rumble_filter: Svf::default(),
+            noise: Noise(0x9E37_79B9),
+            heart_phase: 0.0,
+            heart: Osc::default(),
+            now: Controls::default(),
+            duck: 0.0,
+            daze: 0.0,
+            master_low: Default::default(),
+            seed: 1,
         }
     }
 
-    pub fn play_music(&mut self, track: MusicTrack) {
-        self.music = Some(track);
-        self.music_playing = true;
+    pub fn set_mood(&mut self, mood: Mood) {
+        self.mood = mood;
     }
 
-    pub fn stop_music(&mut self) {
-        self.music_playing = false;
-        if let Ok(mut sid) = self.sid.lock() {
-            for v in &mut sid.voices {
-                v.note_off();
-            }
+    // --- the band ------------------------------------------------------------
+
+    /// Move on by a sixteenth of a bar.
+    fn advance(&mut self) {
+        let mood = self.mood;
+        let new_tune = mood.tune != self.playing;
+        // A new tune waits for the beat, unless it is one that should cut in.
+        let cuts_in = !matches!(mood.tune, Tune::LandNow | Tune::Surface);
+        if new_tune && (cuts_in || self.step.is_multiple_of(4)) {
+            self.playing = mood.tune;
+            self.gear = gear(&mood);
+            (self.bar_number, self.step, self.bar) = (0, 0, None);
+            self.lead.stop();
         }
-    }
-
-    pub fn play_sfx(&mut self, sfx_type: SfxType) {
-        // Simple SFX using voice stealing on sfx_sid.
-        // (voice, frequency, waveform, duration, envelope, slide target)
-        let (voice, freq, wf, dur, env, slide) = match sfx_type {
-            // Descending zap: the classic "pew".
-            SfxType::Fire => (
-                0,
-                1700.0,
-                Waveform::Pulse,
-                0.09,
-                (0.001, 0.02, 0.0, 0.03),
-                Some(210.0),
-            ),
-            SfxType::ExplosionSmall => {
-                (1, 320.0, Waveform::Noise, 0.3, (0.001, 0.1, 0.0, 0.2), None)
-            }
-            SfxType::ExplosionMedium => (
-                0,
-                200.0,
-                Waveform::Noise,
-                0.5,
-                (0.001, 0.15, 0.05, 0.3),
-                None,
-            ),
-            SfxType::ExplosionLarge => {
-                (0, 120.0, Waveform::Noise, 0.8, (0.001, 0.2, 0.1, 0.5), None)
-            }
-            SfxType::PickupFuel => (
-                2,
-                520.0,
-                Waveform::Sawtooth,
-                0.2,
-                (0.005, 0.1, 0.3, 0.1),
-                Some(1040.0),
-            ),
-            SfxType::PickupBonus => (
-                2,
-                660.0,
-                Waveform::Triangle,
-                0.35,
-                (0.005, 0.1, 0.5, 0.2),
-                Some(1760.0),
-            ),
-            SfxType::BarrelRoll => (
-                1,
-                300.0,
-                Waveform::Sawtooth,
-                0.18,
-                (0.001, 0.05, 0.0, 0.1),
-                Some(900.0),
-            ),
-            SfxType::Hit => (
-                0,
-                400.0,
-                Waveform::Noise,
-                0.15,
-                (0.001, 0.05, 0.0, 0.1),
-                None,
-            ),
-            SfxType::TurretFire => (
-                1,
-                900.0,
-                Waveform::Pulse,
-                0.08,
-                (0.001, 0.03, 0.0, 0.02),
-                Some(260.0),
-            ),
-            SfxType::MineWarning => (
-                2,
-                300.0,
-                Waveform::Sawtooth,
-                0.5,
-                (0.05, 0.2, 0.5, 0.3),
-                None,
-            ),
-            SfxType::DockMastertron => (
-                0,
-                660.0,
-                Waveform::Triangle,
-                0.5,
-                (0.02, 0.2, 0.8, 0.4),
-                Some(1320.0),
-            ),
-            SfxType::PhaseTransition => (
-                1,
-                220.0,
-                Waveform::Sawtooth,
-                0.4,
-                (0.01, 0.15, 0.3, 0.3),
-                Some(880.0),
-            ),
-        };
-
-        self.sfx_queue.push(SfxEvent {
-            voice,
-            frequency: freq,
-            waveform: wf,
-            duration: dur,
-            envelope: env,
-            start_time: 0.0,
-            slide_to: slide,
-        });
-    }
-
-    /// Generate audio samples (called from game loop)
-    pub fn generate_samples(&mut self, dt: f32) {
-        let samples_needed = (dt * SAMPLE_RATE as f32) as usize;
-        let sample_dt = 1.0 / SAMPLE_RATE as f32;
-        let mut output = vec![0.0; samples_needed];
-
-        // Tick music SID
-        if self.music_playing {
-            if let (Some(music), Ok(mut sid)) = (&mut self.music, self.sid.lock()) {
-                music.update(dt, &mut sid);
-                for sample in &mut output {
-                    *sample += sid.tick(sample_dt);
+        if self.playing != mood.tune {
+            // Still finishing the old tune's beat.
+        } else if self.step == 0 {
+            let g = gear(&mood);
+            if g != self.gear {
+                // Change up at once, but only drop back at the end of a phrase.
+                if g > self.gear || self.bar_number.is_multiple_of(4) {
+                    (self.gear, self.bar_number) = (g, 0);
                 }
             }
-        } else if let Ok(mut sid) = self.sid.lock() {
-            for sample in &mut output {
-                *sample += sid.tick(sample_dt);
+            self.bar = next_bar(&mood, self.gear, self.bar_number);
+            self.bar_number += 1;
+        }
+        let step_seconds = 60.0 / tempo(&mood) / 4.0;
+        self.until_step += step_seconds;
+        let i = self.step;
+        self.step = (self.step + 1) % 16;
+        let Some(bar) = self.bar else {
+            for g in &mut self.guitars {
+                g.stop();
             }
-        }
-
-        // Tick SFX SID
-        for sample in &mut output {
-            *sample += self.sfx_sid.tick(sample_dt) * 0.6; // SFX at a clear level
-        }
-
-        // Update SFX queue
-        self.update_sfx(dt);
-
-        // Master gain + clamp so the mix sits in [-1, 1] for playback.
-        for s in output.iter_mut() {
-            *s = (*s * 0.4).clamp(-1.0, 1.0);
-        }
-
-        // Store for playback
-        self.buffer = output;
-        self.buffer_pos = 0;
-    }
-
-    pub fn update_sfx(&mut self, dt: f32) {
-        let mut i = 0;
-        while i < self.sfx_queue.len() {
-            let event = &mut self.sfx_queue[i];
-            event.start_time += dt;
-
-            if event.start_time == dt {
-                // Just started
-                let voice = &mut self.sfx_sid.voices[event.voice];
-                voice.note_on(event.frequency);
-                voice.set_waveform(event.waveform);
-                voice.set_envelope(
-                    event.envelope.0,
-                    event.envelope.1,
-                    event.envelope.2,
-                    event.envelope.3,
-                );
-            }
-
-            // Pitch slide toward the target over the note's lifetime.
-            if let Some(target) = event.slide_to {
-                let t = (event.start_time / event.duration).clamp(0.0, 1.0);
-                self.sfx_sid.voices[event.voice].frequency =
-                    event.frequency + (target - event.frequency) * t;
-            }
-
-            if event.start_time >= event.duration {
-                let voice = &mut self.sfx_sid.voices[event.voice];
-                voice.note_off();
-                self.sfx_queue.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Get buffer for macroquad playback (mono, convert to stereo)
-    pub fn get_buffer(&self) -> &[f32] {
-        &self.buffer
-    }
-
-    /// Shared SID reference for direct manipulation
-    pub fn sid(&self) -> Arc<Mutex<SidChip>> {
-        self.sid.clone()
-    }
-}
-
-/// SFX types
-#[derive(Debug, Clone, Copy)]
-pub enum SfxType {
-    Fire,
-    ExplosionSmall,
-    ExplosionMedium,
-    ExplosionLarge,
-    PickupFuel,
-    PickupBonus,
-    BarrelRoll,
-    Hit,
-    TurretFire,
-    MineWarning,
-    DockMastertron,
-    PhaseTransition,
-}
-
-// ========================================================================
-// PREDEFINED MUSIC TRACKS (Rob Hubbard style)
-// ========================================================================
-
-/// Note frequencies (NTSC C64)
-pub mod notes {
-    pub const C1: f32 = 32.70;
-    pub const CS1: f32 = 34.65;
-    pub const D1: f32 = 36.71;
-    pub const DS1: f32 = 38.89;
-    pub const E1: f32 = 41.20;
-    pub const F1: f32 = 43.65;
-    pub const FS1: f32 = 46.25;
-    pub const G1: f32 = 49.00;
-    pub const GS1: f32 = 51.91;
-    pub const A1: f32 = 55.00;
-    pub const AS1: f32 = 58.27;
-    pub const B1: f32 = 61.74;
-
-    pub const C2: f32 = 65.41;
-    pub const CS2: f32 = 69.30;
-    pub const D2: f32 = 73.42;
-    pub const DS2: f32 = 77.78;
-    pub const E2: f32 = 82.41;
-    pub const F2: f32 = 87.31;
-    pub const FS2: f32 = 92.50;
-    pub const G2: f32 = 98.00;
-    pub const GS2: f32 = 103.83;
-    pub const A2: f32 = 110.00;
-    pub const AS2: f32 = 116.54;
-    pub const B2: f32 = 123.47;
-
-    pub const C3: f32 = 130.81;
-    pub const CS3: f32 = 138.59;
-    pub const D3: f32 = 146.83;
-    pub const DS3: f32 = 155.56;
-    pub const E3: f32 = 164.81;
-    pub const F3: f32 = 174.61;
-    pub const FS3: f32 = 185.00;
-    pub const G3: f32 = 196.00;
-    pub const GS3: f32 = 207.65;
-    pub const A3: f32 = 220.00;
-    pub const AS3: f32 = 233.08;
-    pub const B3: f32 = 246.94;
-
-    pub const C4: f32 = 261.63;
-    pub const CS4: f32 = 277.18;
-    pub const D4: f32 = 293.66;
-    pub const DS4: f32 = 311.13;
-    pub const E4: f32 = 329.63;
-    pub const F4: f32 = 349.23;
-    pub const FS4: f32 = 369.99;
-    pub const G4: f32 = 392.00;
-    pub const GS4: f32 = 415.30;
-    pub const A4: f32 = 440.00;
-    pub const AS4: f32 = 466.16;
-    pub const B4: f32 = 493.88;
-
-    pub const C5: f32 = 523.25;
-    pub const CS5: f32 = 554.37;
-    pub const D5: f32 = 587.33;
-    pub const DS5: f32 = 622.25;
-    pub const E5: f32 = 659.25;
-    pub const F5: f32 = 698.46;
-    pub const FS5: f32 = 739.99;
-    pub const G5: f32 = 783.99;
-    pub const GS5: f32 = 830.61;
-    pub const A5: f32 = 880.00;
-    pub const AS5: f32 = 932.33;
-    pub const B5: f32 = 987.77;
-
-    pub const C6: f32 = 1046.50;
-}
-
-// --- chiptune rock helpers -------------------------------------------------
-
-/// Bass voice (1).
-fn bass(freq: f32, beats: f32) -> Note {
-    Note {
-        frequency: freq,
-        duration: beats,
-        voice: 1,
-        waveform: Waveform::Sawtooth,
-        pulse_width: None,
-        slide_to: None,
-    }
-}
-
-/// Rhythm "guitar" voice (2): palm-muted power-chord chug.
-fn rhythm(freq: f32, beats: f32) -> Note {
-    Note {
-        frequency: freq,
-        duration: beats,
-        voice: 2,
-        waveform: Waveform::Sawtooth,
-        pulse_width: None,
-        slide_to: None,
-    }
-}
-
-/// One bar of a heavy three-piece groove: a lead line (voice 0, with optional
-/// string bends), eighth-note bass (voice 1) and palm-muted power-chord chugs
-/// (voice 2) on the given 16th-note steps. No drums — the guitars carry the
-/// rhythm. Lead entries are `(step, frequency, bend_target)`.
-fn heavy_bar(
-    lead_line: &[(usize, f32, Option<f32>)],
-    lead_beats: f32,
-    bass_root: f32,
-    chugs: &[usize],
-) -> Pattern {
-    let mut p = Pattern::new(16);
-    p.step_len = 0.25;
-    p.loop_pattern = false;
-    // Lead guitar, with optional bends.
-    for &(step, freq, bend) in lead_line {
-        if freq > 0.0 {
-            p.set_note(
-                step,
-                Note {
-                    frequency: freq,
-                    duration: lead_beats,
-                    voice: 0,
-                    waveform: Waveform::Sawtooth,
-                    pulse_width: None,
-                    slide_to: bend,
-                },
-            );
-        }
-    }
-    // Bass: eighth notes, octave up on beat 3.
-    for i in (0..16).step_by(2) {
-        let f = if i == 8 { bass_root * 2.0 } else { bass_root };
-        p.set_note(i, bass(f, 0.4));
-    }
-    // Rhythm guitar: tight palm-muted chugs.
-    for &s in chugs {
-        if s < 16 {
-            p.set_note(s, rhythm(bass_root * 2.0, 0.18));
-        }
-    }
-    p
-}
-
-/// A solo bar: lead entries are `(step, frequency, bend_target, beats)`, played
-/// over a sparse power-chord backing so the lead stands out.
-fn solo_bar(
-    lead_line: &[(usize, f32, Option<f32>, f32)],
-    bass_root: f32,
-    chugs: &[usize],
-) -> Pattern {
-    let mut p = Pattern::new(16);
-    p.step_len = 0.25;
-    p.loop_pattern = false;
-    for &(step, freq, bend, beats) in lead_line {
-        if freq > 0.0 && step < 16 {
-            p.set_note(
-                step,
-                Note {
-                    frequency: freq,
-                    duration: beats,
-                    voice: 0,
-                    waveform: Waveform::Sawtooth,
-                    pulse_width: None,
-                    slide_to: bend,
-                },
-            );
-        }
-    }
-    for i in (0..16).step_by(2) {
-        let f = if i == 8 { bass_root * 2.0 } else { bass_root };
-        p.set_note(i, bass(f, 0.4));
-    }
-    for &s in chugs {
-        if s < 16 {
-            p.set_note(s, rhythm(bass_root * 2.0, 0.18));
-        }
-    }
-    p
-}
-
-/// Create title music (slow heavy anthem)
-pub fn create_title_music() -> MusicTrack {
-    // Original heavy anthem in E minor, 92 BPM.
-    let mut track = MusicTrack::new(92.0);
-    track.rows_per_beat = 4.0;
-
-    let em = heavy_bar(
-        &[
-            (0, notes::E4, None),
-            (4, notes::G4, None),
-            (8, notes::B4, Some(notes::A4)),
-            (12, notes::E4, None),
-        ],
-        1.6,
-        notes::E2,
-        &[0, 4, 8, 12],
-    );
-    let c = heavy_bar(
-        &[
-            (0, notes::C5, None),
-            (4, notes::B4, None),
-            (8, notes::G4, None),
-            (12, notes::E4, None),
-        ],
-        1.6,
-        notes::C2,
-        &[0, 4, 8, 12],
-    );
-    let g = heavy_bar(
-        &[
-            (0, notes::G4, None),
-            (4, notes::D5, None),
-            (8, notes::B4, None),
-            (12, notes::G4, None),
-        ],
-        1.6,
-        notes::G2,
-        &[0, 4, 8, 12],
-    );
-    let d = heavy_bar(
-        &[
-            (0, notes::D5, None),
-            (4, notes::A4, None),
-            (8, notes::FS4, Some(notes::A4)),
-            (12, notes::D5, None),
-        ],
-        1.6,
-        notes::D2,
-        &[0, 4, 8, 12],
-    );
-
-    track.add_pattern(em); // 0
-    track.add_pattern(c); // 1
-    track.add_pattern(g); // 2
-    track.add_pattern(d); // 3
-    track.pattern_order = vec![0, 1, 2, 3, 0, 1, 3, 3];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
-    track
-}
-
-/// Create approach music (tension building)
-pub fn create_approach_music() -> MusicTrack {
-    let mut track = MusicTrack::new(120.0);
-
-    let mut pat0 = Pattern::new(32);
-    pat0.step_len = 0.25;
-    // Voice 0: Slow pulse melody
-    for i in 0..32 {
-        let note_idx = i % 8;
-        let freq = match note_idx {
-            0 => notes::C3,
-            1 => notes::D3,
-            2 => notes::DS3,
-            3 => notes::F3,
-            4 => notes::G3,
-            5 => notes::GS3,
-            6 => notes::AS3,
-            _ => notes::C4,
+            self.bass.stop();
+            return;
         };
-        if i % 4 == 0 {
-            pat0.set_note(
-                i,
-                Note {
-                    frequency: freq,
-                    duration: 0.5,
-                    voice: 0,
-                    waveform: Waveform::Pulse,
-                    pulse_width: Some(0.3),
-                    slide_to: None,
-                },
-            );
+        let at = |s: &str| s.as_bytes()[i];
+        self.root = (at(bar.pitch) as char).to_digit(16).unwrap_or(0) as f32;
+        let freq = note(self.root);
+        let accent = if i.is_multiple_of(4) { 1.0 } else { 0.78 };
+        match at(bar.chugs) {
+            b'x' => self
+                .guitars
+                .iter_mut()
+                .for_each(|g| g.strike(freq, true, accent)),
+            b'X' => self
+                .guitars
+                .iter_mut()
+                .for_each(|g| g.strike(freq, false, 1.0)),
+            b'.' => self.guitars.iter_mut().for_each(|g| g.stop()),
+            _ => {}
+        }
+        match at(bar.bass) {
+            b'x' => self.bass.strike(freq * 0.5),
+            b'.' => self.bass.stop(),
+            _ => {}
+        }
+        self.drums.hit(at(bar.drums));
+        for &(step, len, from, to) in bar.lead {
+            if step as usize == i {
+                let up = |n: i8| note(n as f32 + 24.0);
+                let seconds = len as f32 * step_seconds;
+                self.lead.play(up(from), up(to), seconds * 0.96);
+            }
         }
     }
-    // Voice 1: Sub-bass drone
-    pat0.set_note(
-        0,
-        Note {
-            frequency: notes::C1,
-            duration: 4.0,
-            voice: 1,
-            waveform: Waveform::Triangle,
-            pulse_width: None,
-            slide_to: None,
-        },
-    );
-    // Voice 2: Hi-hat pattern
-    for i in 0..32 {
-        if i % 2 == 0 {
-            pat0.set_note(
-                i,
-                Note {
-                    frequency: 2000.0,
-                    duration: 0.1,
-                    voice: 2,
-                    waveform: Waveform::Noise,
-                    pulse_width: None,
-                    slide_to: None,
-                },
+
+    // --- effects -------------------------------------------------------------
+
+    fn add(&mut self, mut b: Blip, pan: f32) {
+        if self.blips.len() >= MAX_BLIPS {
+            // Drop whatever is nearest its end.
+            let oldest = (0..self.blips.len()).max_by(|&a, &b| {
+                let done = |i: usize| self.blips[i].age / self.blips[i].length;
+                done(a).total_cmp(&done(b))
+            });
+            if let Some(i) = oldest {
+                self.blips.swap_remove(i);
+            }
+        }
+        self.seed = self
+            .seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223)
+            | 1;
+        b.noise = Noise(self.seed);
+        b.pan = (b.pan + pan).clamp(-0.85, 0.85);
+        self.blips.push(b);
+    }
+
+    /// From -1 to 1, different every time.
+    fn vary(&mut self) -> f32 {
+        self.noise.hiss()
+    }
+
+    /// A blast: a crack, a body of falling noise, and a thump you feel more than hear.
+    fn boom(&mut self, size: f32, pan: f32) {
+        use Wave::*;
+        let v = 1.0 + 0.12 * self.vary();
+        let long = 0.35 + 1.5 * size;
+        self.add(
+            Blip::new(Noise, 1.0, 1.0, 0.05, 0.40).cut(9000.0, 3000.0),
+            pan,
+        );
+        self.add(
+            Blip::new(Noise, 1.0, 1.0, long, 0.55 + 0.35 * size)
+                .cut(3200.0 * v, 130.0)
+                .curve(3.6)
+                .slide(3.2)
+                .drive(1.5 + 2.0 * size)
+                .wet(0.3),
+            pan,
+        );
+        self.add(
+            Blip::new(Sine, 150.0 * v, 34.0, 0.25 + 0.7 * size, 0.55 + 0.4 * size)
+                .curve(3.0)
+                .slide(6.0)
+                .drive(1.0),
+            pan * 0.4,
+        );
+        self.duck = self.duck.max(0.18 + 0.6 * size);
+    }
+
+    /// China breaking: a spray of short, bright, unrelated tones.
+    fn shatter(&mut self, pieces: usize, pan: f32) {
+        for i in 0..pieces {
+            let f = 2300.0 + 2600.0 * (0.5 + 0.5 * self.vary());
+            let wait = i as f32 * 0.021 + 0.012 * self.vary().abs();
+            let level = 0.13 * (1.0 - i as f32 / (pieces as f32 * 1.4));
+            let side = pan + 0.4 * self.vary();
+            self.add(
+                Blip::new(Wave::Sine, f, f * 0.985, 0.13, level)
+                    .wait(wait)
+                    .curve(6.0)
+                    .wet(0.5),
+                side,
             );
         }
-    }
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0];
-    track
-}
-
-/// Create surface assault music (heavy, palm-muted rock)
-pub fn create_surface_music() -> MusicTrack {
-    // Original heavy riff in E minor over i - VI - III - VII, 104 BPM.
-    let mut track = MusicTrack::new(104.0);
-    track.rows_per_beat = 4.0;
-
-    // Em: low pedal chug under a lead hook.
-    let em = heavy_bar(
-        &[
-            (0, notes::E4, None),
-            (8, notes::G4, Some(notes::A4)),
-            (12, notes::E4, None),
-        ],
-        1.2,
-        notes::E2,
-        &[0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14],
-    );
-    // Em variation.
-    let em2 = heavy_bar(
-        &[
-            (0, notes::B4, None),
-            (6, notes::A4, None),
-            (8, notes::G4, None),
-            (14, notes::E4, None),
-        ],
-        1.2,
-        notes::E2,
-        &[0, 2, 3, 6, 8, 10, 11, 14],
-    );
-    // C.
-    let c = heavy_bar(
-        &[
-            (0, notes::C5, Some(notes::D5)),
-            (8, notes::B4, None),
-            (12, notes::G4, None),
-        ],
-        1.2,
-        notes::C2,
-        &[0, 1, 2, 4, 6, 8, 10, 12, 14],
-    );
-    // D.
-    let d = heavy_bar(
-        &[
-            (0, notes::D5, None),
-            (6, notes::A4, None),
-            (8, notes::FS4, None),
-            (12, notes::D5, None),
-        ],
-        1.2,
-        notes::D2,
-        &[0, 2, 3, 6, 8, 9, 11, 14],
-    );
-    // Breakdown: half-time, one big bend.
-    let brk = heavy_bar(&[(0, notes::E4, Some(notes::E5))], 3.0, notes::E2, &[0, 8]);
-    // Build back in.
-    let build = heavy_bar(
-        &[(12, notes::B4, None)],
-        1.0,
-        notes::E2,
-        &[0, 4, 8, 10, 12, 13, 14, 15],
-    );
-
-    // Lead solo: ascending phrase, high bend, descending shred, climax.
-    let solo1 = solo_bar(
-        &[
-            (0, notes::E4, None, 0.5),
-            (2, notes::G4, None, 0.5),
-            (3, notes::A4, None, 0.5),
-            (4, notes::B4, Some(notes::D5), 1.0),
-            (6, notes::A4, None, 0.5),
-            (7, notes::G4, None, 0.5),
-            (8, notes::E4, None, 0.5),
-            (10, notes::G4, None, 0.5),
-            (11, notes::A4, None, 0.5),
-            (12, notes::B4, None, 0.5),
-            (13, notes::D5, None, 0.5),
-            (14, notes::B4, Some(notes::D5), 1.0),
-        ],
-        notes::E2,
-        &[0, 8],
-    );
-    let solo2 = solo_bar(
-        &[
-            (0, notes::G5, None, 0.5),
-            (2, notes::E5, None, 0.5),
-            (4, notes::D5, Some(notes::E5), 2.0),
-            (8, notes::B4, None, 0.5),
-            (9, notes::A4, None, 0.5),
-            (10, notes::G4, None, 0.5),
-            (12, notes::A4, Some(notes::B4), 1.5),
-        ],
-        notes::C2,
-        &[0, 4, 8, 12],
-    );
-    let solo3 = solo_bar(
-        &[
-            (0, notes::E5, None, 0.25),
-            (1, notes::D5, None, 0.25),
-            (2, notes::B4, None, 0.25),
-            (3, notes::A4, None, 0.25),
-            (4, notes::G4, None, 0.25),
-            (5, notes::E4, None, 0.25),
-            (6, notes::D4, None, 0.25),
-            (7, notes::E4, None, 0.25),
-            (8, notes::G4, None, 0.5),
-            (10, notes::A4, None, 0.5),
-            (12, notes::B4, None, 0.5),
-            (14, notes::D5, None, 0.5),
-        ],
-        notes::D2,
-        &[0, 8],
-    );
-    let solo4 = solo_bar(
-        &[
-            (0, notes::E5, Some(notes::G5), 2.5),
-            (6, notes::D5, None, 0.5),
-            (8, notes::B4, None, 0.5),
-            (10, notes::E5, None, 0.5),
-            (12, notes::G5, Some(notes::A5), 2.0),
-        ],
-        notes::E2,
-        &[0, 4, 8, 12],
-    );
-
-    track.add_pattern(em); // 0
-    track.add_pattern(em2); // 1
-    track.add_pattern(c); // 2
-    track.add_pattern(d); // 3
-    track.add_pattern(brk); // 4
-    track.add_pattern(build); // 5
-    track.add_pattern(solo1); // 6
-    track.add_pattern(solo2); // 7
-    track.add_pattern(solo3); // 8
-    track.add_pattern(solo4); // 9
-                              // verse, chorus, verse, chorus, breakdown+build, SOLO, final chorus
-    track.pattern_order = vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 3, 3];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0)); // power chord: root + fifth
-    track
-}
-
-/// Create reactor music (dark, slow, menacing)
-pub fn create_reactor_music() -> MusicTrack {
-    let mut track = MusicTrack::new(80.0);
-    track.rows_per_beat = 4.0;
-
-    let em = heavy_bar(
-        &[
-            (0, notes::E4, None),
-            (6, notes::FS4, Some(notes::G4)),
-            (12, notes::E4, None),
-        ],
-        2.0,
-        notes::E2,
-        &[0, 3, 8, 11],
-    );
-    let c = heavy_bar(
-        &[
-            (0, notes::C4, None),
-            (6, notes::D4, None),
-            (12, notes::C4, None),
-        ],
-        2.0,
-        notes::C2,
-        &[0, 3, 8, 11],
-    );
-    let d = heavy_bar(
-        &[
-            (0, notes::D4, None),
-            (6, notes::E4, Some(notes::FS4)),
-            (12, notes::D4, None),
-        ],
-        2.0,
-        notes::D2,
-        &[0, 3, 8, 11],
-    );
-
-    track.add_pattern(em); // 0
-    track.add_pattern(c); // 1
-    track.add_pattern(d); // 2
-    track.pattern_order = vec![0, 0, 1, 2, 0, 0, 1, 2];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
-    track
-}
-
-/// Create escape music (frantic, driving)
-pub fn create_escape_music() -> MusicTrack {
-    let mut track = MusicTrack::new(168.0);
-    track.rows_per_beat = 4.0;
-
-    let em = heavy_bar(
-        &[
-            (0, notes::E5, None),
-            (2, notes::G5, None),
-            (4, notes::E5, None),
-            (6, notes::B4, None),
-            (8, notes::G5, None),
-            (10, notes::E5, None),
-            (12, notes::B4, None),
-            (14, notes::E5, None),
-        ],
-        0.3,
-        notes::E2,
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    );
-    let c = heavy_bar(
-        &[
-            (0, notes::C5, None),
-            (2, notes::E5, None),
-            (4, notes::G5, None),
-            (6, notes::C5, None),
-            (8, notes::G4, None),
-            (10, notes::E4, None),
-            (12, notes::G4, None),
-            (14, notes::C5, None),
-        ],
-        0.3,
-        notes::C2,
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    );
-    let d = heavy_bar(
-        &[
-            (0, notes::D5, None),
-            (2, notes::FS5, None),
-            (4, notes::A5, None),
-            (6, notes::D5, None),
-            (8, notes::A4, None),
-            (10, notes::FS4, None),
-            (12, notes::A4, None),
-            (14, notes::D5, None),
-        ],
-        0.3,
-        notes::D2,
-        &[0, 2, 4, 6, 8, 10, 12, 14],
-    );
-
-    track.add_pattern(em); // 0
-    track.add_pattern(c); // 1
-    track.add_pattern(d); // 2
-    track.pattern_order = vec![0, 1, 2, 0, 1, 2, 2, 2];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
-    track
-}
-
-/// Create bonus music (happy, major)
-pub fn create_bonus_music() -> MusicTrack {
-    let mut track = MusicTrack::new(130.0);
-
-    let mut pat0 = Pattern::new(16);
-    pat0.step_len = 0.25;
-    // Voice 0: Happy major melody
-    let melody = [
-        notes::C5,
-        notes::E5,
-        notes::G5,
-        notes::C6,
-        notes::A5,
-        notes::G5,
-        notes::E5,
-        notes::C5,
-        notes::F4,
-        notes::A4,
-        notes::C5,
-        notes::F5,
-        notes::E5,
-        notes::D5,
-        notes::C5,
-        0.0,
-    ];
-    for (i, &freq) in melody.iter().enumerate() {
-        if freq > 0.0 {
-            pat0.set_note(
-                i,
-                Note {
-                    frequency: freq,
-                    duration: 0.5,
-                    voice: 0,
-                    waveform: Waveform::Triangle,
-                    pulse_width: None,
-                    slide_to: None,
-                },
-            );
-        }
-    }
-    // Voice 1: Walking bass
-    let bass = [
-        notes::C3,
-        notes::E3,
-        notes::G3,
-        notes::C4,
-        notes::A3,
-        notes::F3,
-        notes::D3,
-        notes::G3,
-        notes::F3,
-        notes::A3,
-        notes::C4,
-        notes::F4,
-        notes::E3,
-        notes::D3,
-        notes::C3,
-        notes::G3,
-    ];
-    for (i, &freq) in bass.iter().enumerate() {
-        pat0.set_note(
-            i,
-            Note {
-                frequency: freq,
-                duration: 0.5,
-                voice: 1,
-                waveform: Waveform::Sawtooth,
-                pulse_width: None,
-                slide_to: None,
-            },
+        self.add(
+            Blip::new(Wave::Noise, 1.0, 1.0, 0.22, 0.28)
+                .band(6200.0, 3800.0, 1.4)
+                .wet(0.4),
+            pan,
         );
     }
-    // Voice 2: Light percussion
-    for i in 0..16 {
-        if i % 4 == 0 {
-            pat0.set_note(
-                i,
-                Note {
-                    frequency: 80.0,
-                    duration: 0.1,
-                    voice: 2,
-                    waveform: Waveform::Triangle,
-                    pulse_width: None,
-                    slide_to: None,
-                },
-            );
-        }
-        if i % 4 == 2 {
-            pat0.set_note(
-                i,
-                Note {
-                    frequency: 500.0,
-                    duration: 0.05,
-                    voice: 2,
-                    waveform: Waveform::Noise,
-                    pulse_width: None,
-                    slide_to: None,
-                },
-            );
+
+    /// Make a noise. `pan` is where it comes from, -1 left to 1 right.
+    pub fn play(&mut self, sfx: Sfx, pan: f32) {
+        use Wave::*;
+        let v = 1.0 + 0.05 * self.vary();
+        match sfx {
+            Sfx::Start => {
+                for (i, n) in [0.0, 7.0, 12.0].into_iter().enumerate() {
+                    let f = note(n + 12.0);
+                    let b = Blip::new(Saw, f, f, 1.1, 0.24)
+                        .cut(5200.0, 700.0)
+                        .drive(4.0);
+                    self.add(b.wait(i as f32 * 0.012).wet(0.4), pan);
+                }
+                self.boom(0.5, 0.0);
+            }
+            Sfx::Fire => {
+                self.add(
+                    Blip::new(Pulse, 1750.0 * v, 240.0, 0.12, 0.17)
+                        .curve(3.4)
+                        .slide(4.5)
+                        .cut(7000.0, 1800.0),
+                    pan,
+                );
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.028, 0.10).band(5200.0, 2400.0, 0.9),
+                    pan,
+                );
+                self.add(Blip::new(Sine, 420.0, 90.0, 0.06, 0.16), pan);
+            }
+            Sfx::EnemyFire => {
+                self.add(
+                    Blip::new(Saw, 760.0 * v, 170.0, 0.20, 0.17)
+                        .cut(3200.0, 700.0)
+                        .curve(3.0),
+                    pan,
+                );
+                self.add(Blip::new(Pulse, 770.0 * v, 150.0, 0.16, 0.07), pan);
+            }
+            Sfx::Clink => {
+                for f in [2130.0, 3370.0, 5230.0] {
+                    self.add(
+                        Blip::new(Sine, f * v, f * v, 0.16, 0.12)
+                            .curve(6.0)
+                            .wet(0.4),
+                        pan,
+                    );
+                }
+            }
+            Sfx::Break(kind) => {
+                self.boom(0.22, pan);
+                match kind {
+                    Fitting::China => self.shatter(9, pan),
+                    Fitting::Duck => {
+                        // One last indignant squeak.
+                        self.add(
+                            Blip::new(Pulse, 620.0, 1650.0, 0.11, 0.24)
+                                .attack(0.01)
+                                .cut(4200.0, 4200.0)
+                                .curve(0.8)
+                                .slide(2.0),
+                            pan,
+                        );
+                        self.add(
+                            Blip::new(Pulse, 1500.0, 700.0, 0.20, 0.20)
+                                .wait(0.12)
+                                .attack(0.01)
+                                .cut(3800.0, 2200.0)
+                                .curve(2.0)
+                                .slide(1.5),
+                            pan,
+                        );
+                    }
+                    Fitting::Can => {
+                        // The propellant goes.
+                        self.add(
+                            Blip::new(Noise, 1.0, 1.0, 0.65, 0.34)
+                                .band(7600.0, 2600.0, 1.2)
+                                .curve(2.6)
+                                .wet(0.3),
+                            pan,
+                        );
+                        self.add(
+                            Blip::new(Sine, 1240.0, 1180.0, 0.35, 0.10)
+                                .curve(5.0)
+                                .wet(0.5),
+                            pan,
+                        );
+                    }
+                    Fitting::Plunger => {
+                        self.add(
+                            Blip::new(Sine, 130.0, 720.0, 0.10, 0.55)
+                                .attack(0.004)
+                                .curve(1.2)
+                                .slide(-2.0),
+                            pan,
+                        );
+                        self.add(
+                            Blip::new(Sine, 210.0, 900.0, 0.07, 0.30)
+                                .wait(0.13)
+                                .curve(1.5)
+                                .slide(-2.0),
+                            pan,
+                        );
+                    }
+                    Fitting::Robot => {
+                        for i in 0..6 {
+                            let f = 380.0 + 900.0 * self.vary().abs();
+                            self.add(
+                                Blip::new(Pulse, f, f * 0.8, 0.055, 0.14)
+                                    .wait(i as f32 * 0.06)
+                                    .curve(1.0),
+                                pan,
+                            );
+                        }
+                        self.add(
+                            Blip::new(Saw, 520.0, 50.0, 0.55, 0.20)
+                                .cut(2600.0, 300.0)
+                                .slide(2.0),
+                            pan,
+                        );
+                    }
+                }
+            }
+            Sfx::EnemyDown => self.boom(0.30, pan),
+            Sfx::EliteDown => {
+                self.boom(0.62, pan);
+                self.add(
+                    Blip::new(Saw, 880.0, 62.0, 0.9, 0.24)
+                        .cut(4200.0, 300.0)
+                        .slide(2.0)
+                        .drive(2.0)
+                        .wet(0.5),
+                    pan,
+                );
+            }
+            Sfx::Hit => {
+                self.boom(0.55, 0.0);
+                self.shatter(5, 0.0);
+                self.add(
+                    Blip::new(Pulse, 330.0, 82.0, 0.5, 0.20)
+                        .cut(2400.0, 300.0)
+                        .drive(2.0),
+                    0.0,
+                );
+                self.daze = 1.0;
+                self.duck = 0.9;
+            }
+            Sfx::Death => {
+                self.boom(1.0, 0.0);
+                self.boom(0.8, 0.3);
+                self.add(
+                    Blip::new(Saw, 660.0, 30.0, 2.0, 0.34)
+                        .cut(5000.0, 120.0)
+                        .slide(2.5)
+                        .curve(2.0)
+                        .drive(3.0)
+                        .wet(0.6),
+                    0.0,
+                );
+                self.daze = 1.6;
+                self.duck = 1.0;
+            }
+            Sfx::Roll => {
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.42, 0.42)
+                        .attack(0.12)
+                        .band(420.0, 2900.0, 1.6)
+                        .curve(1.6)
+                        .slide(-1.5),
+                    pan,
+                );
+                self.add(
+                    Blip::new(Saw, 90.0, 260.0, 0.40, 0.14)
+                        .attack(0.08)
+                        .cut(500.0, 1500.0)
+                        .curve(1.4)
+                        .slide(1.0),
+                    pan,
+                );
+            }
+            Sfx::EdgeOn => {
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.16, 0.24)
+                        .attack(0.03)
+                        .band(1500.0, 5200.0, 2.2)
+                        .curve(2.0)
+                        .slide(1.0),
+                    pan,
+                );
+                self.add(Blip::new(Sine, 1900.0, 2600.0, 0.13, 0.05).curve(3.0), pan);
+            }
+            Sfx::Wave => {
+                for i in 0..3 {
+                    let k = i as f32;
+                    self.add(
+                        Blip::new(Saw, 520.0 + 70.0 * k, 190.0 + 20.0 * k, 0.85, 0.10)
+                            .wait(k * 0.10)
+                            .attack(0.35)
+                            .cut(900.0, 3400.0)
+                            .curve(1.2)
+                            .slide(-1.5)
+                            .wet(0.4),
+                        pan * 0.8,
+                    );
+                }
+            }
+            Sfx::Elite => {
+                // A growl, and a chord with nothing friendly in it.
+                for (i, n) in [12.0, 13.0, 18.0, 23.0, 24.0].into_iter().enumerate() {
+                    let f = note(n);
+                    self.add(
+                        Blip::new(Saw, f * 1.06, f, 1.5, 0.12)
+                            .wait(i as f32 * 0.035)
+                            .attack(0.02)
+                            .cut(4800.0, 500.0)
+                            .curve(2.4)
+                            .drive(1.5)
+                            .wet(0.6),
+                        pan * 0.5,
+                    );
+                }
+                self.add(
+                    Blip::new(Pulse, 46.0, 38.0, 1.3, 0.40)
+                        .attack(0.05)
+                        .cut(700.0, 180.0)
+                        .curve(1.8)
+                        .drive(3.0),
+                    pan * 0.5,
+                );
+                self.duck = self.duck.max(0.5);
+            }
+            Sfx::Drain => {
+                // A gulp from the pipes, then the alarm.
+                for i in 0..5 {
+                    let f = 120.0 + 60.0 * self.vary().abs();
+                    self.add(
+                        Blip::new(Sine, f, f * 3.2, 0.075, 0.34)
+                            .wait(i as f32 * 0.075)
+                            .attack(0.01)
+                            .curve(1.2)
+                            .slide(-1.5),
+                        pan,
+                    );
+                }
+                for i in 0..2 {
+                    let b = Blip::new(Pulse, 740.0, 523.0, 0.24, 0.13)
+                        .cut(2800.0, 1800.0)
+                        .curve(1.2)
+                        .slide(9.0);
+                    self.add(b.wait(0.10 + i as f32 * 0.26).wet(0.4), pan);
+                }
+            }
+            Sfx::Ping(near) => {
+                let f = 620.0 * 2f32.powf(near * 1.2);
+                self.add(
+                    Blip::new(Sine, f, f, 0.075, 0.10 + 0.16 * near)
+                        .curve(3.0)
+                        .wet(0.3),
+                    pan,
+                );
+                self.add(
+                    Blip::new(Pulse, f * 2.0, f * 2.0, 0.03, 0.03 + 0.05 * near),
+                    pan,
+                );
+            }
+            Sfx::FewLeft => {
+                for (i, n) in [24.0, 27.0, 31.0, 36.0].into_iter().enumerate() {
+                    self.add(
+                        Blip::new(Pulse, note(n), note(n), 0.30, 0.13)
+                            .wait(i as f32 * 0.085)
+                            .cut(4200.0, 1500.0)
+                            .wet(0.5),
+                        0.0,
+                    );
+                }
+                self.duck = self.duck.max(0.3);
+            }
+            Sfx::LandNow => {
+                for i in 0..3 {
+                    let wait = i as f32 * 0.34;
+                    self.add(
+                        Blip::new(Saw, 392.0, 587.0, 0.30, 0.20)
+                            .wait(wait)
+                            .attack(0.02)
+                            .cut(2600.0, 3200.0)
+                            .curve(0.6)
+                            .slide(1.0)
+                            .drive(1.5)
+                            .wet(0.5),
+                        -0.3,
+                    );
+                    self.add(
+                        Blip::new(Saw, 394.0, 591.0, 0.30, 0.20)
+                            .wait(wait)
+                            .attack(0.02)
+                            .cut(2600.0, 3200.0)
+                            .curve(0.6)
+                            .slide(1.0)
+                            .drive(1.5)
+                            .wet(0.5),
+                        0.3,
+                    );
+                }
+                self.duck = self.duck.max(0.6);
+            }
+            Sfx::Touchdown => {
+                self.boom(0.25, 0.0);
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.5, 0.26)
+                        .band(3100.0, 1300.0, 5.0)
+                        .curve(2.0)
+                        .wet(0.4),
+                    0.0,
+                );
+                for i in 0..2 {
+                    self.add(
+                        Blip::new(Pulse, 96.0, 61.0, 0.16, 0.42)
+                            .wait(0.42 + i as f32 * 0.17)
+                            .cut(1100.0, 300.0)
+                            .drive(2.0)
+                            .wet(0.6),
+                        0.0,
+                    );
+                }
+                self.duck = 1.0;
+            }
+            Sfx::Rod(n) => {
+                // Up a minor scale with every rod, so a good run climbs.
+                const SCALE: [f32; 5] = [0.0, 3.0, 5.0, 7.0, 10.0];
+                let n = n.saturating_sub(1) as usize;
+                let semis = SCALE[n % 5] + 12.0 * (n / 5) as f32 + 24.0;
+                for (i, k) in [0.0, 12.0].into_iter().enumerate() {
+                    let f = note(semis + k);
+                    self.add(
+                        Blip::new(Pulse, f, f, 0.34, 0.20 - 0.08 * i as f32)
+                            .wait(i as f32 * 0.06)
+                            .cut(6500.0, 1700.0)
+                            .curve(3.5)
+                            .wet(0.5),
+                        0.0,
+                    );
+                }
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.24, 0.26)
+                        .band(700.0, 3600.0, 3.0)
+                        .curve(1.5)
+                        .slide(1.0),
+                    0.0,
+                );
+                self.add(Blip::new(Sine, 120.0, 52.0, 0.2, 0.42), 0.0);
+            }
+            Sfx::RodMiss => {
+                for f in [92.0, 97.5] {
+                    self.add(
+                        Blip::new(Pulse, f, f * 0.94, 0.32, 0.27)
+                            .cut(1700.0, 900.0)
+                            .curve(1.0)
+                            .drive(2.5),
+                        0.0,
+                    );
+                }
+            }
+            Sfx::Second(left) => {
+                let f = if left == 0 { 1760.0 } else { 880.0 };
+                let long = if left == 0 { 0.5 } else { 0.11 };
+                for pan in [-0.4, 0.4] {
+                    self.add(
+                        Blip::new(Pulse, f, f, long, 0.17)
+                            .cut(5200.0, 3000.0)
+                            .curve(1.2)
+                            .wet(0.4),
+                        pan,
+                    );
+                }
+                self.add(Blip::new(Sine, 95.0, 40.0, 0.3, 0.5), 0.0);
+            }
+            Sfx::TakeOff => {
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 1.4, 0.55)
+                        .attack(0.25)
+                        .cut(300.0, 5200.0)
+                        .curve(1.3)
+                        .slide(1.0)
+                        .drive(1.0)
+                        .wet(0.4),
+                    0.0,
+                );
+                self.add(
+                    Blip::new(Saw, 55.0, 330.0, 1.2, 0.24)
+                        .attack(0.15)
+                        .cut(600.0, 2600.0)
+                        .curve(1.4)
+                        .slide(1.0)
+                        .drive(2.0),
+                    0.0,
+                );
+                self.boom(0.6, 0.0);
+            }
+            Sfx::FinalBlast => {
+                // Everything is sucked in first, then let go.
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.55, 0.50)
+                        .attack(0.52)
+                        .cut(300.0, 9000.0)
+                        .curve(0.1)
+                        .slide(-3.0)
+                        .wet(0.5),
+                    0.0,
+                );
+                self.add(
+                    Blip::new(Saw, 60.0, 520.0, 0.55, 0.22)
+                        .attack(0.5)
+                        .cut(400.0, 5000.0)
+                        .curve(0.1)
+                        .slide(-2.5)
+                        .drive(2.0),
+                    0.0,
+                );
+                let w = 0.68;
+                self.add(
+                    Blip::new(Noise, 1.0, 1.0, 0.09, 0.75)
+                        .wait(w)
+                        .cut(12_000.0, 5000.0),
+                    0.0,
+                );
+                for (pan, cut) in [(-0.6, 4200.0), (0.6, 3600.0), (0.0, 1500.0)] {
+                    self.add(
+                        Blip::new(Noise, 1.0, 1.0, 4.2, 0.62)
+                            .wait(w)
+                            .cut(cut, 70.0)
+                            .curve(3.0)
+                            .slide(2.6)
+                            .drive(4.0)
+                            .wet(0.6),
+                        pan,
+                    );
+                }
+                self.add(
+                    Blip::new(Sine, 120.0, 24.0, 3.0, 1.0)
+                        .wait(w)
+                        .curve(2.4)
+                        .slide(4.0)
+                        .drive(2.5),
+                    0.0,
+                );
+                self.add(
+                    Blip::new(Sine, 62.0, 31.0, 2.4, 0.5)
+                        .wait(w + 0.35)
+                        .curve(2.2)
+                        .slide(2.0)
+                        .drive(1.0),
+                    0.0,
+                );
+                for i in 0..10 {
+                    let f = 900.0 + 2600.0 * self.vary().abs();
+                    let side = self.vary() * 0.8;
+                    self.add(
+                        Blip::new(Sine, f, f * 0.96, 0.4, 0.07)
+                            .wait(w + 0.5 + i as f32 * 0.13)
+                            .curve(4.0)
+                            .wet(0.9),
+                        side,
+                    );
+                }
+                self.duck = 1.0;
+            }
+            Sfx::ExtraLife => {
+                for (i, n) in [24.0, 28.0, 31.0, 36.0, 40.0, 43.0].into_iter().enumerate() {
+                    self.add(
+                        Blip::new(Pulse, note(n), note(n), 0.22, 0.16)
+                            .wait(i as f32 * 0.07)
+                            .cut(6000.0, 2500.0)
+                            .wet(0.5),
+                        0.0,
+                    );
+                }
+            }
+            Sfx::Rumble => {
+                let size = 0.25 + 0.3 * self.vary().abs();
+                self.boom(size, pan);
+            }
         }
     }
-    track.add_pattern(pat0);
-    track.pattern_order = vec![0, 0];
-    track
-}
 
-/// Create game over music (slow, heavy, sad)
-pub fn create_gameover_music() -> MusicTrack {
-    let mut track = MusicTrack::new(72.0);
-    track.rows_per_beat = 4.0;
+    // --- the mix -------------------------------------------------------------
 
-    // A slow descending minor cadence: Em - C - B - Em.
-    let e1 = solo_bar(
-        &[
-            (0, notes::E4, None, 2.0),
-            (6, notes::G4, Some(notes::FS4), 2.0),
-        ],
-        notes::E2,
-        &[0, 8],
-    );
-    let c1 = solo_bar(
-        &[(0, notes::E4, None, 2.0), (6, notes::D4, None, 2.0)],
-        notes::C2,
-        &[0, 8],
-    );
-    let b1 = solo_bar(
-        &[(0, notes::D4, None, 2.0), (6, notes::B3, None, 2.0)],
-        notes::B2,
-        &[0, 8],
-    );
-    let e2 = solo_bar(
-        &[(0, notes::A3, None, 2.0), (6, notes::E3, None, 3.0)],
-        notes::E2,
-        &[0, 8],
-    );
+    fn sample(&mut self) -> (f32, f32) {
+        if self.until_step <= 0.0 {
+            self.advance();
+        }
+        self.until_step -= DT;
 
-    track.add_pattern(e1); // 0
-    track.add_pattern(c1); // 1
-    track.add_pattern(b1); // 2
-    track.add_pattern(e2); // 3
-    track.pattern_order = vec![0, 1, 2, 3];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
-    track
-}
+        let m = self.mood;
+        let tense = self.now.tension.run(m.tension, 1.2);
+        let over_hull = self.playing == Tune::Surface;
+        let gain = match self.playing {
+            Tune::Title | Tune::Victory | Tune::Triumph => 0.6,
+            Tune::Surface => 0.30 + 0.7 * tense,
+            Tune::Reactor => 0.35 + 0.6 * m.clock,
+            Tune::GameOver => 0.45,
+            Tune::LandNow => 0.38 + 0.5 * m.clock,
+            Tune::Escape => 0.45 + 0.45 * m.clock.max(tense),
+            _ => 0.85,
+        };
+        let gain = self.now.gain.run(gain, 3.0);
 
-/// Create victory music (triumphant)
-pub fn create_victory_music() -> MusicTrack {
-    let mut track = MusicTrack::new(140.0);
-    track.rows_per_beat = 4.0;
+        // The band.
+        let left = self.guitars[0].run(gain);
+        let right = self.guitars[1].run(gain);
+        let bass = self.bass.run(tense);
+        let lead = self.lead.run() * self.lead_level;
+        let (el, er) = self.echo.run(lead, 60.0 / tempo(&m) * 0.75);
+        let drums = self.drums.run();
+        let strings = match self.playing {
+            Tune::Surface => ((tense - 0.42) * 1.7).clamp(0.0, 1.0),
+            Tune::LandNow => 0.35 + 0.5 * m.clock,
+            Tune::Approach => 0.45,
+            Tune::Reactor => 0.12 + 0.9 * m.clock * m.clock,
+            Tune::Escape => ((tense - 0.3) * 1.4).max(m.clock * 0.8).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let strings = self.now.strings.run(strings, 0.9);
+        let (sl, sr) = if strings > 0.002 {
+            // In the reactor they climb without ever arriving.
+            let lift = if self.playing == Tune::Reactor {
+                m.clock * 7.0
+            } else {
+                0.0
+            };
+            self.strings.run(
+                if over_hull { 0.0 } else { self.root.min(4.0) } + lift,
+                strings,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let rhythm = 0.50 + 0.16 * gain;
+        let mid = bass * 0.50 + lead * 0.30 + drums * 0.62;
+        let mut l = left * rhythm + right * rhythm * 0.22 + mid + el * 0.12 + sl * strings * 0.9;
+        let mut r = right * rhythm + left * rhythm * 0.22 + mid + er * 0.12 + sr * strings * 0.9;
 
-    // E - A - B - E power-chord fanfare with a rising lead.
-    let e1 = heavy_bar(
-        &[
-            (0, notes::E4, None),
-            (4, notes::GS4, None),
-            (8, notes::B4, None),
-            (12, notes::E5, None),
-        ],
-        0.8,
-        notes::E2,
-        &[0, 4, 8, 12],
-    );
-    let a1 = heavy_bar(
-        &[
-            (0, notes::A4, None),
-            (4, notes::CS5, None),
-            (8, notes::E5, None),
-            (12, notes::A5, None),
-        ],
-        0.8,
-        notes::A2,
-        &[0, 4, 8, 12],
-    );
-    let b1 = heavy_bar(
-        &[
-            (0, notes::B4, None),
-            (4, notes::DS5, None),
-            (8, notes::FS5, None),
-            (12, notes::B5, None),
-        ],
-        0.8,
-        notes::B2,
-        &[0, 4, 8, 12],
-    );
-    let e2 = solo_bar(
-        &[
-            (0, notes::E5, None, 1.0),
-            (4, notes::GS5, None, 1.0),
-            (8, notes::B5, Some(notes::E5), 2.0),
-        ],
-        notes::E2,
-        &[0, 4, 8, 12],
-    );
+        // Make way for the big moments, and come back gradually.
+        self.duck *= 1.0 - 1.9 * DT;
+        self.daze = (self.daze - 0.75 * DT).max(0.0);
+        let quiet = 1.0 - 0.72 * self.duck.min(1.0);
+        // On the last life, and after a blow, the band sounds as if from another room.
+        let heart = self.now.heart.run(m.heart, 1.5);
+        let dull = (self.daze.min(1.0) * 0.96).max(heart * 0.42);
+        let cut = 17_000.0 * 0.026f32.powf(self.now.muffle.run(dull, 9.0));
+        l = self.master_low[0].run(l * quiet, cut, 0.7).low;
+        r = self.master_low[1].run(r * quiet, cut, 0.7).low;
 
-    track.add_pattern(e1); // 0
-    track.add_pattern(a1); // 1
-    track.add_pattern(b1); // 2
-    track.add_pattern(e2); // 3
-    track.pattern_order = vec![0, 1, 2, 3, 3];
-    track.set_arpeggio(2, Arpeggio::new(vec![0, 7], 4.0));
-    track
-}
+        // The heartbeat: two thumps, quicker as things get worse.
+        if heart > 0.003 {
+            self.heart_phase = (self.heart_phase + DT * (1.15 + 1.1 * tense)).fract();
+            let beat = |at: f32| {
+                let t = self.heart_phase - at;
+                if t > 0.0 {
+                    (-t * 17.0).exp() * (t * 90.0).min(1.0)
+                } else {
+                    0.0
+                }
+            };
+            let thump = beat(0.0) + 0.7 * beat(0.24);
+            let x = (self.heart.sine(47.0) * thump * 2.0).tanh() * heart * 0.55;
+            l += x;
+            r += x;
+        }
 
-// ========================================================================
-// MUSIC PHASES
-// ========================================================================
+        // The Manta's engines, well underneath.
+        let throttle = self.now.throttle.run(m.throttle, 4.0);
+        if throttle > 0.002 {
+            let f = 44.0 + 58.0 * throttle;
+            let x = self.engine[0].saw(f)
+                + self.engine[1].saw(f * 1.506) * 0.6
+                + self.noise.hiss() * 0.7;
+            let x = self.engine_filter.run(x, 130.0 + 620.0 * throttle, 1.2).low;
+            l += x * 0.075 * (0.4 + throttle);
+            r += x * 0.075 * (0.4 + throttle);
+        }
+        // The ship tearing itself apart.
+        let rumble = self.now.rumble.run(m.rumble, 3.0);
+        if rumble > 0.002 {
+            let x = self.noise.hiss();
+            let x = self
+                .rumble_filter
+                .run(x, 70.0 + 260.0 * rumble * rumble, 0.9)
+                .low;
+            let x = (x * 5.0 * rumble).tanh() * 0.42 * rumble;
+            l += x;
+            r += x;
+        }
 
-/// High-level phase used to select background music.
-///
-/// Decoupled from the old arena `GameState` so the scrolling game can drive the
-/// audio engine directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MusicPhase {
-    Ready,
-    Approach,
-    Surface,
-    Reactor,
-    Escape,
-    Bonus,
-    GameOver,
-    Victory,
-}
+        // Effects, and the room they ring in.
+        let (mut fl, mut fr, mut wet) = (0.0, 0.0, lead * 0.05);
+        self.blips.retain_mut(|b| match b.run() {
+            Some(x) => {
+                fl += x * (1.0 - b.pan).min(1.0);
+                fr += x * (1.0 + b.pan).min(1.0);
+                wet += x * b.wet;
+                true
+            }
+            None => false,
+        });
+        let (wl, wr) = self.room.run(wet);
+        l = l * 0.62 + (fl + wl) * 0.80;
+        r = r * 0.62 + (fr + wr) * 0.80;
+        // A soft ceiling: loud moments lean into it rather than crackling.
+        let limit = |x: f32| (x * 1.05).tanh() * 0.96;
+        (limit(l), limit(r))
+    }
 
-/// Initialize the audio engine with the music for a phase.
-pub fn init_audio_for_phase(engine: &mut AudioEngine, phase: MusicPhase) {
-    let track = match phase {
-        MusicPhase::Ready => create_title_music(),
-        MusicPhase::Approach => create_approach_music(),
-        MusicPhase::Surface => create_surface_music(),
-        MusicPhase::Reactor => create_reactor_music(),
-        MusicPhase::Escape => create_escape_music(),
-        MusicPhase::Bonus => create_bonus_music(),
-        MusicPhase::GameOver => create_gameover_music(),
-        MusicPhase::Victory => create_victory_music(),
-    };
-    engine.play_music(track);
-}
-
-/// Switch background music if the phase changed since the last call.
-///
-/// Sample generation is driven by the platform: the CPAL callback on desktop,
-/// or the game loop on the web.
-pub fn set_music_phase(engine: &mut AudioEngine, phase: MusicPhase) {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static LAST_PHASE: AtomicU8 = AtomicU8::new(255);
-
-    let code = match phase {
-        MusicPhase::Ready => 0,
-        MusicPhase::Approach => 1,
-        MusicPhase::Surface => 2,
-        MusicPhase::Reactor => 3,
-        MusicPhase::Escape => 4,
-        MusicPhase::Bonus => 5,
-        MusicPhase::GameOver => 6,
-        MusicPhase::Victory => 7,
-    };
-
-    if LAST_PHASE.swap(code, Ordering::Relaxed) != code {
-        init_audio_for_phase(engine, phase);
+    /// Fill `out` with left and right samples in turn.
+    pub fn render(&mut self, out: &mut [f32]) {
+        for pair in out.chunks_exact_mut(2) {
+            let (l, r) = self.sample();
+            pair[0] = l;
+            pair[1] = r;
+        }
     }
 }
 
@@ -1675,23 +1056,62 @@ pub fn set_music_phase(engine: &mut AudioEngine, phase: MusicPhase) {
 mod tests {
     use super::*;
 
+    fn play(engine: &mut AudioEngine, mood: Mood, seconds: f32) -> Vec<f32> {
+        engine.set_mood(mood);
+        let mut out = vec![0.0; (seconds * SAMPLE_RATE as f32) as usize * 2];
+        engine.render(&mut out);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        out
+    }
+
+    fn loudness(s: &[f32]) -> f32 {
+        (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt()
+    }
+
     #[test]
-    fn every_phase_has_audible_music() {
-        use MusicPhase::*;
-        for phase in [
-            Ready, Approach, Surface, Reactor, Escape, Bonus, GameOver, Victory,
+    fn every_tune_can_be_heard_and_silence_is_silent() {
+        use Tune::*;
+        for tune in [
+            Title, Approach, Surface, LandNow, Reactor, Escape, Triumph, GameOver, Victory,
         ] {
-            let mut engine = AudioEngine::new();
-            init_audio_for_phase(&mut engine, phase);
-            let mut peak = 0.0f32;
-            for _ in 0..120 {
-                engine.generate_samples(1.0 / 60.0);
-                for sample in engine.get_buffer() {
-                    assert!(sample.is_finite());
-                    peak = peak.max(sample.abs());
-                }
-            }
-            assert!(peak > 0.01, "{phase:?} is silent");
+            let mood = Mood {
+                tune,
+                ..Default::default()
+            };
+            let out = play(&mut AudioEngine::new(), mood, 3.0);
+            assert!(loudness(&out) > 0.02, "{tune:?} is silent");
         }
+        let out = play(&mut AudioEngine::new(), Mood::default(), 0.5);
+        assert!(loudness(&out) < 1e-4);
+    }
+
+    #[test]
+    fn danger_makes_the_music_harder() {
+        let at = |tension: f32| {
+            let mood = Mood {
+                tune: Tune::Surface,
+                tension,
+                ..Default::default()
+            };
+            let mut engine = AudioEngine::new();
+            play(&mut engine, mood, 1.0);
+            loudness(&play(&mut engine, mood, 5.0))
+        };
+        let (calm, steady, hot) = (at(0.0), at(0.35), at(0.95));
+        assert!(calm < steady && steady < hot, "{calm} {steady} {hot}");
+        assert!(hot > calm * 1.3, "{calm} {hot}");
+    }
+
+    #[test]
+    fn effects_end_and_never_pile_up() {
+        let mut engine = AudioEngine::new();
+        for i in 0..200 {
+            engine.play(Sfx::Fire, 0.0);
+            engine.play(Sfx::Break(Fitting::China), (i as f32 * 0.7).sin());
+        }
+        assert!(engine.blips.len() <= MAX_BLIPS);
+        engine.play(Sfx::FinalBlast, 0.0);
+        play(&mut engine, Mood::default(), 6.0);
+        assert!(engine.blips.is_empty());
     }
 }

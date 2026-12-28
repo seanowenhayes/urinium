@@ -13,6 +13,7 @@ fn window_conf() -> Conf {
         window_height: 600,
         fullscreen: false,
         window_resizable: true,
+        high_dpi: true,
         ..Default::default()
     }
 }
